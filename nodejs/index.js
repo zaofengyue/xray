@@ -107,23 +107,30 @@ function isContainerEnvironment() {
 }
 
 function resolveCoreDir() {
+  const isLinux = os.platform() === 'linux';
   const home = process.env.HOME || (os.platform() === 'win32' ? process.env.USERPROFILE : '/root') || '.';
   let uid = 0;
   try {
     if (typeof process.getuid === 'function') uid = process.getuid();
     else if (os.userInfo) uid = os.userInfo().uid || 0;
   } catch {}
-  const candidates = [
-    '/opt/xray-core',
-    path.join(home, '.xray-core'),
-    path.join(process.cwd(), '.xray-core'),
-    path.join(os.tmpdir(), `xray-core-${uid}`)
-  ];
+  const candidates = isLinux
+    ? [
+        '/opt/xray-core',
+        path.join(home, '.xray-core'),
+        path.join(process.cwd(), '.xray-core'),
+        path.join(os.tmpdir(), `xray-core-${uid}`)
+      ]
+    : [
+        path.join(process.cwd(), '.xray-core'),
+        path.join(home, '.xray-core'),
+        path.join(os.tmpdir(), `xray-core-${uid}`)
+      ];
 
   for (const dir of candidates) {
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      if (os.platform() !== 'win32') {
+      if (isLinux || os.platform() !== 'win32') {
         const stat = fs.statSync(dir);
         const isPrebaked = (dir === '/opt/xray-core' && stat.uid === 0 && uid !== 0 && isContainerEnvironment());
         if (!isPrebaked && typeof process.getuid === 'function' && stat.uid !== uid) continue;
@@ -144,8 +151,10 @@ function resolveCoreDir() {
 
 function resolveAssetDir(coreDir) {
   if (fs.existsSync(path.join(coreDir, 'geoip.dat'))) return coreDir;
-  for (const ad of ['/opt/xray-core', '/usr/local/share/xray', '/usr/share/xray']) {
-    if (fs.existsSync(path.join(ad, 'geoip.dat'))) return ad;
+  if (os.platform() === 'linux') {
+    for (const ad of ['/opt/xray-core', '/usr/local/share/xray', '/usr/share/xray']) {
+      if (fs.existsSync(path.join(ad, 'geoip.dat'))) return ad;
+    }
   }
   return coreDir;
 }

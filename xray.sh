@@ -447,7 +447,7 @@ download_xray() {
     log "Xray 核心 SHA256 安全校验通过 (${act_sha:0:16}...)"
   else
     warn "未能获取 Xray 官方发布哈希或缺少 sha256sum 工具"
-    if [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then
+    if [ "${NON_INTERACTIVE_INSTALL:-0}" != "1" ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then
       read -p "是否在无安全哈希校验下强行继续？[y/N]: " bypass_chk </dev/tty
       case "$bypass_chk" in
         y|Y) warn "已确认跳过 SHA256 完整性校验" ;;
@@ -3418,34 +3418,53 @@ do_install() {
     fi
   fi
 
-  # 保存配置
-  set_val UUID "$in_uuid"
-  set_val NAME "$in_name"
-  set_val DISABLE_ARGO "${in_disable_argo:-false}"
-  set_val ARGO_DOMAIN "${in_argo_domain:-}"
-  set_val ARGO_AUTH "${in_argo_auth:-}"
-  set_val ARGO_PORT "${in_argo_port:-8001}"
-  set_val CF_PREFER_HOST "${in_pref_host:-www.visa.com.tw}"
+  # 保存配置并完成部署启动
+  _apply_and_start_install \
+    "$in_uuid" "$in_name" "${in_disable_argo:-false}" "${in_argo_domain:-}" "${in_argo_auth:-}" \
+    "${in_argo_port:-8001}" "${in_pref_host:-www.visa.com.tw}" "${in_reality_port:-}" "${in_xhttp_port:-}" \
+    "${in_reality_domain:-www.iij.ad.jp}" "${in_ss_port:-}" "${in_ss_pass:-}" "${in_s5_port:-}" \
+    "${in_s5_user:-}" "${in_s5_pass:-}" "${in_trojan_port:-}" "0"
+}
 
-  set_val REALITY_PORT "${in_reality_port:-}"
-  set_val XHTTP_PORT "${in_xhttp_port:-}"
-  set_val REALITY_DOMAIN "${in_reality_domain:-www.iij.ad.jp}"
-  set_val SS_PORT "${in_ss_port:-}"
-  set_val SS_PASS "${in_ss_pass:-}"
-  set_val S5_PORT "${in_s5_port:-}"
-  set_val S5_USER "${in_s5_user:-}"
-  set_val S5_PASS "${in_s5_pass:-}"
-  set_val TROJAN_PORT "${in_trojan_port:-}"
+_apply_and_start_install() {
+  local p_uuid="$1" p_name="$2" p_dis_argo="$3" p_argo_dom="$4" p_argo_auth="$5"
+  local p_argo_port="$6" p_pref_host="$7" p_real_port="$8" p_xh_port="$9"
+  local p_real_dom="${10}" p_ss_port="${11}" p_ss_pass="${12}" p_s5_port="${13}"
+  local p_s5_user="${14}" p_s5_pass="${15}" p_tr_port="${16}" p_silent="${17:-0}"
 
-  open_firewall_port "$in_reality_port" tcp
-  open_firewall_port "$in_xhttp_port" tcp
-  open_firewall_port "$in_trojan_port" tcp
-  open_firewall_port "$in_ss_port" both
-  open_firewall_port "$in_s5_port" both
+  set_val UUID "$p_uuid"
+  set_val NAME "$p_name"
+  set_val DISABLE_ARGO "${p_dis_argo:-false}"
+  set_val ARGO_DOMAIN "${p_argo_dom:-}"
+  set_val ARGO_AUTH "${p_argo_auth:-}"
+  set_val ARGO_PORT "${p_argo_port:-8001}"
+  set_val CF_PREFER_HOST "${p_pref_host:-www.visa.com.tw}"
+
+  set_val REALITY_PORT "${p_real_port:-}"
+  set_val XHTTP_PORT "${p_xh_port:-}"
+  set_val REALITY_DOMAIN "${p_real_dom:-www.iij.ad.jp}"
+  set_val SS_PORT "${p_ss_port:-}"
+  set_val SS_PASS "${p_ss_pass:-}"
+  set_val S5_PORT "${p_s5_port:-}"
+  set_val S5_USER "${p_s5_user:-}"
+  set_val S5_PASS "${p_s5_pass:-}"
+  set_val TROJAN_PORT "${p_tr_port:-}"
+
+  open_firewall_port "$p_real_port" tcp
+  open_firewall_port "$p_xh_port" tcp
+  open_firewall_port "$p_tr_port" tcp
+  open_firewall_port "$p_ss_port" both
+  open_firewall_port "$p_s5_port" both
 
   log "正在准备组件与二进制核心..."
-  ensure_binaries || { warn "二进制安装准备失败，请检查网络或架构支持"; press_any_key; return 1; }
-  generate_config || { warn "初始配置生成失败，请检查日志排查"; press_any_key; return 1; }
+  if ! ensure_binaries; then
+    if [ "$p_silent" = "1" ]; then die "二进制安装准备失败，请检查网络或架构支持"; fi
+    warn "二进制安装准备失败，请检查网络或架构支持"; press_any_key; return 1
+  fi
+  if ! generate_config; then
+    if [ "$p_silent" = "1" ]; then die "初始配置生成失败，请检查日志排查"; fi
+    warn "初始配置生成失败，请检查日志排查"; press_any_key; return 1
+  fi
   setup_systemd
   setup_shortcuts
   touch "$APP_DIR/.xray_installed" 2>/dev/null || true
@@ -3459,7 +3478,7 @@ do_install() {
     nohup "$APP_DIR/xray.sh" run >/dev/null 2>&1 &
   fi
 
-  if [ "${in_disable_argo:-false}" != "true" ]; then
+  if [ "${p_dis_argo:-false}" != "true" ]; then
     log "正在建立 Cloudflare Argo 隧道并获取临时域名..."
     local cf_wait=0 cur_argo=""
     while [ $cf_wait -lt 25 ]; do
@@ -3481,8 +3500,164 @@ do_install() {
   fi
 
   generate_sub
-  log "Xray 部署成功！正在进入控制面板..."
-  sleep 1
+  if [ "$p_silent" = "1" ]; then
+    log "Xray 静默部署成功！"
+    echo -e "\n${GREEN}=== 节点订阅明细 ===${RESET}"
+    [ -f "$SUB_RAW_FILE" ] && cat "$SUB_RAW_FILE"
+    echo -e "\n${GREEN}=== Base64 订阅内容 ===${RESET}"
+    [ -f "$SUB_FILE" ] && cat "$SUB_FILE"
+    echo ""
+    log "日常运维快捷指令: xray (面板) | xray-sub (订阅) | xray-log (日志) | xray-del (卸载)"
+  else
+    log "Xray 部署成功！正在进入控制面板..."
+    sleep 1
+  fi
+}
+
+has_install_env_vars() {
+  case "$(printf '%s:%s' "${AUTO_INSTALL:-}" "${NON_INTERACTIVE:-}" | tr '[:upper:]' '[:lower:]')" in
+    *true*|*1*) return 0 ;;
+  esac
+  [ -n "${UUID:-}${PUBLIC_IP:-}${CUSTOM_PUBLIC_IP:-}${IP:-}${SERVER_DOMAIN:-}${DISABLE_ARGO:-}${ARGO_DOMAIN:-}${ARGO_AUTH:-}${ARGO_PORT:-}${ARGO_PROTOCOL:-}${CF_PREFER_HOST:-}${REALITY_PORT:-}${XHTTP_PORT:-}${REALITY_DOMAIN:-}${SS_PORT:-}${SS_PASS:-}${S5_PORT:-}${S5_USER:-}${S5_PASS:-}${TROJAN_PORT:-}${TROJAN_PASS:-}${KOMARI_DOMAIN:-}${KOMARI_TOKEN:-}${XHTTP_DOWN_MODE:-}${XHTTP_DOWN_DOMAIN:-}${XHTTP_DOWN_HOST:-}${USE_GHPROXY:-}" ]
+}
+
+# 解析环境变量中的端口：已显式传入则校验（'0' 或空串表示禁用）；未传入时 auto 生成随机高位端口、off 保持禁用
+_resolve_env_port() {
+  local var_name="$1" default_mode="$2" argo_p="${3:-8001}"
+  if [ -n "${!var_name+x}" ]; then
+    local val="${!var_name}"
+    val="$(printf '%s' "$val" | tr -d '[:space:]')"
+    if [ -z "$val" ] || [ "$val" = "0" ]; then
+      echo ""
+      return 0
+    fi
+    is_valid_port "$val" || die "环境变量 ${var_name}='${val}' 无效（必须为 1-65535 整数，或填 0 关闭）"
+    case "$val" in
+      10000|10001|10002|10003|10808) die "环境变量 ${var_name}=${val} 与脚本内部保留端口冲突" ;;
+    esac
+    [ "$val" = "$argo_p" ] && die "环境变量 ${var_name}=${val} 与 ARGO_PORT (${argo_p}) 冲突"
+    if [ -f "$USED_PORTS_FILE" ] && grep -qx "$val" "$USED_PORTS_FILE" 2>/dev/null; then
+      die "环境变量 ${var_name}=${val} 与其他已指定端口重复"
+    fi
+    echo "$val" >> "$USED_PORTS_FILE"
+    echo "$val"
+    return 0
+  fi
+  if [ "$default_mode" = "auto" ]; then
+    get_random_high_port
+  else
+    echo ""
+  fi
+}
+
+do_install_env() {
+  export NON_INTERACTIVE_INSTALL=1
+  export DEBIAN_FRONTEND=noninteractive
+  log "检测到前置环境变量配置，启动无交互自动部署模式..."
+  ensure_basic_deps
+  [ -x "$XRAY_BIN" ] && { do_stop >/dev/null 2>&1 || true; }
+
+  rm -f "$USED_PORTS_FILE"
+  : > "$USED_PORTS_FILE"
+
+  # 提前写入镜像代理与可选全局配置，确保下载阶段即生效
+  [ -n "${USE_GHPROXY:-}" ] && set_val USE_GHPROXY "$USE_GHPROXY"
+  [ -n "${PORT:-}" ] && set_val PORT "$PORT"
+  [ -n "${SUB:-}" ] && set_val SUB "$SUB"
+  [ -n "${ARGO_PROTOCOL:-}" ] && set_val ARGO_PROTOCOL "$ARGO_PROTOCOL"
+  [ -n "${XHTTP_DOWN_MODE:-}" ] && set_val XHTTP_DOWN_MODE "$XHTTP_DOWN_MODE"
+  [ -n "${XHTTP_DOWN_DOMAIN:-}" ] && set_val XHTTP_DOWN_DOMAIN "$(normalize_host "$XHTTP_DOWN_DOMAIN")"
+  [ -n "${XHTTP_DOWN_HOST:-}" ] && set_val XHTTP_DOWN_HOST "$(normalize_host "$XHTTP_DOWN_HOST")"
+  [ -n "${KOMARI_DOMAIN:-}" ] && set_val KOMARI_DOMAIN "$KOMARI_DOMAIN"
+  [ -n "${KOMARI_TOKEN:-}" ] && set_val KOMARI_TOKEN "$KOMARI_TOKEN"
+
+  local raw_pub="${CUSTOM_PUBLIC_IP:-${IP:-${PUBLIC_IP:-}}}"
+  if [ -n "$raw_pub" ]; then
+    raw_pub="$(printf '%s' "$raw_pub" | tr -d '[:space:]')"
+    if is_valid_ip "$raw_pub"; then
+      set_val CUSTOM_PUBLIC_IP "$raw_pub"
+    elif [ -z "${SERVER_DOMAIN:-}" ]; then
+      SERVER_DOMAIN="$raw_pub"
+    fi
+  fi
+  [ -n "${SERVER_DOMAIN:-}" ] && set_val SERVER_DOMAIN "$(normalize_host "$SERVER_DOMAIN")"
+
+  local in_uuid in_name in_disable_argo in_argo_domain="" in_argo_auth="" in_argo_port="8001" in_pref_host
+  local in_reality_port="" in_xhttp_port="" in_reality_domain in_ss_port="" in_ss_pass="" in_s5_port="" in_s5_user="" in_s5_pass="" in_trojan_port=""
+
+  if [ -n "${UUID:-}" ]; then
+    if is_valid_uuid "$UUID"; then
+      in_uuid="$UUID"
+    else
+      warn "传入的 UUID='${UUID}' 格式不合法，将自动生成标准 UUID"
+      in_uuid="$(get_uuid)"
+    fi
+  else
+    in_uuid="$(get_uuid)"
+  fi
+
+  if [ -n "${NAME:-}" ]; then
+    in_name="$(printf '%s' "$NAME" | tr -d '\r\n"' | tr -d "'")"
+  else
+    in_name="$(get_node_name_prefix)"
+  fi
+
+  case "$(printf '%s' "${DISABLE_ARGO:-false}" | tr '[:upper:]' '[:lower:]')" in
+    true|1) in_disable_argo="true" ;;
+    *)      in_disable_argo="false" ;;
+  esac
+
+  if [ -n "${ARGO_PORT:-}" ]; then
+    if is_valid_port "$ARGO_PORT" && ! [[ "$ARGO_PORT" =~ ^(10000|10001|10002|10003|10808)$ ]]; then
+      in_argo_port="$ARGO_PORT"
+    else
+      warn "无效的 ARGO_PORT='${ARGO_PORT}'，已回退默认端口 8001"
+      in_argo_port="8001"
+    fi
+  fi
+  [ "$in_disable_argo" != "true" ] && echo "$in_argo_port" >> "$USED_PORTS_FILE"
+
+  in_pref_host="${CF_PREFER_HOST:-www.visa.com.tw}"
+  if [ "$in_disable_argo" != "true" ]; then
+    in_argo_domain="$(normalize_host "${ARGO_DOMAIN:-}")"
+    in_argo_auth="$(printf '%s' "${ARGO_AUTH:-}" | tr -d '\r' | awk '{print $NF}')"
+    if [ -n "$in_argo_domain" ] && [ -z "$in_argo_auth" ]; then
+      warn "已指定 ARGO_DOMAIN 但未提供 ARGO_AUTH，已自动切换为临时隧道"
+      in_argo_domain=""
+    fi
+  fi
+
+  # 先占位显式指定端口，再为未指定的默认协议分配不冲突的高位端口
+  [ -n "${REALITY_PORT+x}" ] && { in_reality_port="$(_resolve_env_port REALITY_PORT off "$in_argo_port")" || exit 1; }
+  [ -n "${XHTTP_PORT+x}" ]   && { in_xhttp_port="$(_resolve_env_port XHTTP_PORT off "$in_argo_port")" || exit 1; }
+  [ -n "${SS_PORT+x}" ]      && { in_ss_port="$(_resolve_env_port SS_PORT off "$in_argo_port")" || exit 1; }
+  [ -n "${S5_PORT+x}" ]      && { in_s5_port="$(_resolve_env_port S5_PORT off "$in_argo_port")" || exit 1; }
+  [ -n "${TROJAN_PORT+x}" ]  && { in_trojan_port="$(_resolve_env_port TROJAN_PORT off "$in_argo_port")" || exit 1; }
+
+  [ -z "${REALITY_PORT+x}" ] && { in_reality_port="$(_resolve_env_port REALITY_PORT auto "$in_argo_port")" || exit 1; }
+  [ -z "${XHTTP_PORT+x}" ]   && { in_xhttp_port="$(_resolve_env_port XHTTP_PORT auto "$in_argo_port")" || exit 1; }
+  [ -z "${SS_PORT+x}" ]      && { in_ss_port="$(_resolve_env_port SS_PORT auto "$in_argo_port")" || exit 1; }
+
+  in_reality_domain="$(printf '%s' "${REALITY_DOMAIN:-www.iij.ad.jp}" | tr -d '[:space:]')"
+  in_reality_domain="${in_reality_domain:-www.iij.ad.jp}"
+
+  in_ss_pass="$(get_ss2022_key "${SS_PASS:-}")"
+
+  [ -n "${S5_USER:-}" ] && set_val S5_USER "$(printf '%s' "$S5_USER" | tr -d '[:space:]"' | tr -d "'")"
+  [ -n "${S5_PASS:-}" ] && set_val S5_PASS "$(printf '%s' "$S5_PASS" | tr -d '[:space:]"' | tr -d "'")"
+  read -r in_s5_user in_s5_pass <<< "$(get_socks5_creds)"
+
+  if [ -n "$in_trojan_port" ] && [ -n "${TROJAN_PASS:-}" ]; then
+    local clean_tp
+    clean_tp="$(printf '%s' "$TROJAN_PASS" | tr -d '[:space:]@#/?&:"' | tr -d "'")"
+    [ -n "$clean_tp" ] && set_val TROJAN_PASS "$clean_tp"
+  fi
+
+  _apply_and_start_install \
+    "$in_uuid" "$in_name" "$in_disable_argo" "$in_argo_domain" "$in_argo_auth" \
+    "$in_argo_port" "$in_pref_host" "$in_reality_port" "$in_xhttp_port" \
+    "$in_reality_domain" "$in_ss_port" "$in_ss_pass" "$in_s5_port" \
+    "$in_s5_user" "$in_s5_pass" "$in_trojan_port" "1"
 }
 
 # ── 18. 日志查看器 (do_log) ──────────────────────────────────────────────────
@@ -4191,11 +4366,15 @@ if [ -z "${BASH_SOURCE[0]:-}" ] || [ "${BASH_SOURCE[0]}" = "$0" ]; then
     restart)  do_restart ;;
     sub)      show_sub ;;
     log)      do_log ;;
-    install)  do_install ;;
+    install)  if has_install_env_vars; then do_install_env; else do_install; fi ;;
     update)   menu_update ;;
     rollback) do_rollback ;;
     del)      do_uninstall ;;
     *)
+      if has_install_env_vars; then
+        do_install_env
+        exit $?
+      fi
       if [ ! -x "$XRAY_BIN" ]; then
         do_install
       fi

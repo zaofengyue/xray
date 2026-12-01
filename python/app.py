@@ -62,6 +62,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -129,14 +130,24 @@ def is_container_environment() -> bool:
         return False
 
 def resolve_core_dir() -> Path:
+    is_linux = platform.system().lower() == "linux"
     home = Path(os.environ.get("HOME") or (os.environ.get("USERPROFILE") if platform.system().lower() == "windows" else "/root") or ".")
     uid = os.getuid() if hasattr(os, "getuid") else 0
-    candidates = [
-        Path("/opt/xray-core"),
-        home / ".xray-core",
-        Path.cwd() / ".xray-core",
-        Path(f"/tmp/xray-core-{uid}")
-    ]
+    tmp_base = Path(tempfile.gettempdir())
+    candidates = (
+        [
+            Path("/opt/xray-core"),
+            home / ".xray-core",
+            Path.cwd() / ".xray-core",
+            tmp_base / f"xray-core-{uid}",
+        ]
+        if is_linux
+        else [
+            Path.cwd() / ".xray-core",
+            home / ".xray-core",
+            tmp_base / f"xray-core-{uid}",
+        ]
+    )
     for c in candidates:
         try:
             c.mkdir(parents=True, exist_ok=True)
@@ -159,16 +170,17 @@ def resolve_core_dir() -> Path:
             return c
         except Exception:
             continue
-    fallback = Path("/tmp/xray-core")
+    fallback = tmp_base / "xray-core"
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 
 def resolve_asset_dir(core_dir: Path) -> Path:
     if (core_dir / "geoip.dat").exists():
         return core_dir
-    for ad in [Path("/opt/xray-core"), Path("/usr/local/share/xray"), Path("/usr/share/xray")]:
-        if (ad / "geoip.dat").exists():
-            return ad
+    if platform.system().lower() == "linux":
+        for ad in [Path("/opt/xray-core"), Path("/usr/local/share/xray"), Path("/usr/share/xray")]:
+            if (ad / "geoip.dat").exists():
+                return ad
     return core_dir
 
 HOME_DIR = Path(os.environ.get("HOME") or (os.environ.get("USERPROFILE") if platform.system().lower() == "windows" else "/root") or ".")
