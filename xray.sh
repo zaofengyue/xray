@@ -3337,14 +3337,17 @@ do_rollback() {
 menu_update() {
   clear
   echo -e "${GREEN}==================== 在线升级 ====================${RESET}"
-  local cur_xray="未安装"
+  local cur_xray="未安装" cur_t2s="未安装"
   [ -x "$XRAY_BIN" ] && cur_xray="$("$XRAY_BIN" version 2>/dev/null | head -1 | awk '{print $2}')"
+  [ -x "$TURN2SOCKS_BIN" ] && cur_t2s="$("$TURN2SOCKS_BIN" -v 2>/dev/null | head -1)"
   echo -e "当前核心版本: ${CYAN}${cur_xray}${RESET}"
+  echo -e "当前 TURN 转接: ${CYAN}${cur_t2s}${RESET}"
   echo -e "${GREEN}----------------------------------------------------${RESET}"
   echo -e "${WHITE} 1. 升级 Xray 核心${RESET}"
-  echo -e "${WHITE} 2. 更新管理脚本${RESET}"
+  echo -e "${WHITE} 2. 更新 turn2socks${RESET}"
+  echo -e "${WHITE} 3. 更新管理脚本${RESET}"
   if [ -f "$APP_DIR/xray.sh.bak" ]; then
-    echo -e "${WHITE} 3. 回退管理脚本${RESET}"
+    echo -e "${WHITE} 4. 回退管理脚本${RESET}"
   fi
   echo -e "${WHITE} 0. 返回面板${RESET}"
   echo -e "${GREEN}----------------------------------------------------${RESET}"
@@ -3357,8 +3360,32 @@ menu_update() {
       fi
       press_any_key
       ;;
-    2) do_update_script ;;
-    3)
+    2)
+      local had_bak=0
+      if [ -x "$TURN2SOCKS_BIN" ]; then
+        cp -f "$TURN2SOCKS_BIN" "${TURN2SOCKS_BIN}.bak" 2>/dev/null && had_bak=1
+      fi
+      stop_turn2socks 2>/dev/null || true
+      rm -f "$TURN2SOCKS_BIN"
+      if download_turn2socks; then
+        rm -f "${TURN2SOCKS_BIN}.bak" 2>/dev/null || true
+        log "turn2socks 已更新至最新版！"
+        if [ -f "$OUTBOUND_FILE" ] && [ "$(grep '^TYPE=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2-)" = "turn" ]; then
+          start_turn2socks || true
+          do_restart
+        fi
+      else
+        if [ "$had_bak" = "1" ] && [ -f "${TURN2SOCKS_BIN}.bak" ]; then
+          mv -f "${TURN2SOCKS_BIN}.bak" "$TURN2SOCKS_BIN" 2>/dev/null || true
+          chmod +x "$TURN2SOCKS_BIN" 2>/dev/null || true
+          warn "更新失败，已自动恢复原 turn2socks 版本"
+          [ -f "$OUTBOUND_FILE" ] && [ "$(grep '^TYPE=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2-)" = "turn" ] && { start_turn2socks || true; }
+        fi
+      fi
+      press_any_key
+      ;;
+    3) do_update_script ;;
+    4)
       if [ -f "$APP_DIR/xray.sh.bak" ]; then
         do_rollback
       else

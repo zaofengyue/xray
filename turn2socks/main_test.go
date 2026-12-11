@@ -34,11 +34,12 @@ type mock struct {
 	ctrls                []net.Conn
 	nonce                string
 
-	failPerm   bool // CreatePermission 返回 403
-	staleOnce  int32
-	fakeV6     bool          // IPv6 目标不真实拨号 (沙箱可能没有 IPv6)
-	hangTarget string        // 命中该 peer 时延迟响应 Connect，模拟死 IP 超时
-	hangDelay  time.Duration
+	failPerm    bool // CreatePermission 返回 403
+	staleOnce   int32
+	fakeV6      bool          // IPv6 目标不真实拨号 (沙箱可能没有 IPv6)
+	hangTarget  string        // 命中该 peer 时延迟响应 Connect，模拟死 IP 超时
+	hangDelay   time.Duration
+	enforce446  bool // 模拟 RFC 6062: 同一控制连接(Allocation)重复 Connect 同一 peer 返回 446
 }
 
 func verifyMI(raw, key []byte) bool {
@@ -127,6 +128,7 @@ func (m *mock) authed(msg *stunMessage, typ uint16) []byte {
 }
 
 func (m *mock) handle(c net.Conn) {
+	seenPeers := map[string]bool{}
 	for {
 		msg, err := readStun(c)
 		if err != nil {
@@ -195,6 +197,11 @@ func (m *mock) handle(c net.Conn) {
 				}()
 				continue
 			}
+			if m.enforce446 && seenPeers[peer] {
+				c.Write(errResp(446, msg.TxID, 0x011A))
+				continue
+			}
+			seenPeers[peer] = true
 			var pc net.Conn
 			if !(m.fakeV6 && strings.HasPrefix(peer, "[")) {
 				var err error
@@ -501,5 +508,49 @@ func TestConnectTimeoutKeepsSession(t *testing.T) {
 	defer c3.Close()
 	if got := atomic.LoadInt32(&m.allocs); got != 1 {
 		t.Fatalf("迟到响应不应破坏控制连接，期望 allocs=1，实际=%d", got)
+	}
+}
+
+func TestConnect446EphemeralFallback(t *testing.T) {
+	m := newMock(t)
+	m.enforce446 = true
+	port := echoServer(t)
+
+	tc := &TurnClient{Server: m.ln.Addr().String(), Username: "u", Password: "p", Timeout: 3 * time.Second}
+	defer tc.Close()
+
+	// 第 1 条连接走共享 Allocation
+	c1, err := tc.DialRelay(context.Background(), net.ParseIP("127.0.0.1"), port)
+	if err != nil {
+		t.Fatalf("第 1 条连接失败: %v", err)
+	}
+	defer c1.Close()
+
+	// 第 2 条并发连向同一 IP:port，共享 Allocation 返回 446，应自动走独立临时 Allocation 并成功收发数据
+	c2, err := tc.DialRelay(context.Background(), net.ParseIP("127.0.0.1"), port)
+	if err != nil {
+		t.Fatalf("446 兜底连接失败: %v", err)
+	}
+	if _, err := c2.Write([]byte("ping446")); err != nil {
+		t.Fatalf("c2 写入失败: %v", err)
+	}
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(c2, buf); err != nil || string(buf) != "ping446" {
+		t.Fatalf("c2 回显异常: %q, err=%v", string(buf), err)
+	}
+	_ = c2.Close()
+
+	// 应有 2 次 Allocation（1 个共享 + 1 个临时）
+	if got := atomic.LoadInt32(&m.allocs); got != 2 {
+		t.Fatalf("期望 allocs=2 (1共享+1临时)，实际=%d", got)
+	}
+
+	// 验证 c1 仍正常工作，共享会话未被破坏
+	if _, err := c1.Write([]byte("stillok")); err != nil {
+		t.Fatalf("c1 写入失败: %v", err)
+	}
+	buf1 := make([]byte, 7)
+	if _, err := io.ReadFull(c1, buf1); err != nil || string(buf1) != "stillok" {
+		t.Fatalf("c1 回显异常: %q, err=%v", string(buf1), err)
 	}
 }
