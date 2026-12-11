@@ -1865,25 +1865,34 @@ menu_outbound() {
   echo -e "${GREEN}----------------------------------------------------${RESET}"
   echo -e "${WHITE} 1. 设置 Socks5 出口${RESET}"
   echo -e "${WHITE} 2. 设置 HTTP 出口${RESET}"
-  echo -e "${WHITE} 3. 设置 TURN 出口${RESET}"
-  echo -e "${WHITE} 4. 设置 WARP 出口${RESET}"
-  echo -e "${WHITE} 5. 分流模式${RESET}"
-  echo -e "${WHITE} 6. 恢复直连${RESET}"
+  echo -e "${WHITE} 3. 设置 HTTPS 出口${RESET}"
+  echo -e "${WHITE} 4. 设置 TURN 出口${RESET}"
+  echo -e "${WHITE} 5. 设置 WARP 出口${RESET}"
+  echo -e "${WHITE} 6. 分流模式${RESET}"
+  echo -e "${WHITE} 7. 恢复直连${RESET}"
   echo -e "${WHITE} 0. 返回面板${RESET}"
   echo -e "${GREEN}----------------------------------------------------${RESET}"
-  read -p "请输入选项 [0-6]: " o_opt
+  read -p "请输入选项 [0-7]: " o_opt
   case "$o_opt" in
-    1|2)
-      local proto="socks" p_host p_port p_user p_pass=""
+    1|2|3)
+      local proto="socks" p_host p_port p_user p_pass="" p_sni="" p_sha256=""
       [ "$o_opt" = "2" ] && proto="http"
+      [ "$o_opt" = "3" ] && proto="https"
       read -p "代理服务器 IP/域名: " p_host
-      p_host="$(printf '%s' "$p_host" | tr -d '[:space:]')"
+      p_host="$(normalize_host "$p_host")"
+      p_host="${p_host#[}"; p_host="${p_host%]}"
       if [ -z "$p_host" ] || [[ "$p_host" =~ [\"\\\'\<\>\;\&] ]]; then
         warn "代理服务器地址格式非法，请勿包含引号或特殊符号"
         press_any_key
         return
       fi
-      p_port="$(prompt_remote_port "代理端口: " "")"
+      local default_port=""
+      [ "$proto" = "https" ] && default_port="443"
+      if [ -n "$default_port" ]; then
+        p_port="$(prompt_remote_port "代理端口 [默认 ${default_port}]: " "$default_port")"
+      else
+        p_port="$(prompt_remote_port "代理端口: " "")"
+      fi
       if [ -z "$p_port" ]; then
         warn "代理端口不能为空"
         press_any_key
@@ -1896,6 +1905,48 @@ menu_outbound() {
         echo ""
         p_pass="${p_pass//$'\r'/}"
       fi
+      if [ "$proto" = "https" ]; then
+        read -p "TLS SNI 域名 [纯 IP 或同代理域名可留空]: " p_sni
+        p_sni="$(normalize_host "$p_sni")"
+        p_sni="${p_sni#[}"; p_sni="${p_sni%]}"
+        if [ -n "$p_sni" ] && [[ "$p_sni" =~ [\"\\\'\<\>\;\&] ]]; then
+          warn "SNI 域名格式非法，将留空使用默认策略"
+          p_sni=""
+        fi
+        read -p "目标是否使用自签证书 (自动提取 SHA-256 指纹固定信任)？[y/N，默认 N]: " _insec_c
+        case "$_insec_c" in
+          y|Y)
+            if command -v openssl >/dev/null 2>&1; then
+              log "正在连接目标 HTTPS 代理提取叶证书 SHA-256 指纹..."
+              local conn_addr="${p_host}:${p_port}"
+              [[ "$p_host" == *:* ]] && conn_addr="[${p_host}]:${p_port}"
+              local probe_sni="$p_sni"
+              [ -z "$probe_sni" ] && ! is_valid_ip "$p_host" && probe_sni="$p_host"
+              local sni_opt=()
+              [ -n "$probe_sni" ] && ! is_valid_ip "$probe_sni" && sni_opt=(-servername "$probe_sni")
+              if command -v timeout >/dev/null 2>&1; then
+                p_sha256="$(timeout 8 openssl s_client -connect "$conn_addr" "${sni_opt[@]}" </dev/null 2>/dev/null | openssl x509 -outform der 2>/dev/null | sha256sum 2>/dev/null | cut -d' ' -f1 || true)"
+              else
+                p_sha256="$(openssl s_client -connect "$conn_addr" "${sni_opt[@]}" </dev/null 2>/dev/null | openssl x509 -outform der 2>/dev/null | sha256sum 2>/dev/null | cut -d' ' -f1 || true)"
+              fi
+              p_sha256="$(printf '%s' "$p_sha256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+            fi
+            if [[ "$p_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              log "已自动提取证书指纹: ${p_sha256}"
+            else
+              warn "自动提取证书指纹失败（目标可能暂不可达或本机缺少 openssl）"
+              read -p "请手动粘贴 64 位叶证书 SHA-256 指纹 (留空取消): " p_sha256
+              p_sha256="$(printf '%s' "$p_sha256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+              if ! [[ "$p_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+                warn "证书指纹格式无效（需为 64 位十六进制字符），已取消保存"
+                press_any_key
+                return
+              fi
+            fi
+            ;;
+          *) p_sha256="" ;;
+        esac
+      fi
       local r_m
       r_m="$(prompt_route_mode)"
       outbound_backup
@@ -1905,6 +1956,8 @@ HOST=${p_host}
 PORT=${p_port}
 USER=${p_user}
 PASS=${p_pass}
+SNI=${p_sni}
+CERT_SHA256=${p_sha256}
 ROUTE_MODE=${r_m}
 EOF
       chmod 600 "$OUTBOUND_FILE"
@@ -1912,7 +1965,7 @@ EOF
       apply_outbound_change && { stop_turn2socks 2>/dev/null || true; }
       press_any_key
       ;;
-    3)
+    4)
       echo -e "${CYAN}提示: TURN 出口将由配套组件 turn2socks 进行本地转接${RESET}"
       local t_host t_port t_user t_pass="" t_lport
       read -p "TURN 服务器地址: " t_host
@@ -1964,10 +2017,10 @@ EOF
         press_any_key
       fi
       ;;
-    4)
+    5)
       setup_warp_outbound
       ;;
-    5)
+    6)
       if [ ! -f "$OUTBOUND_FILE" ]; then
         warn "当前未设置任何外置出口，无法切换分流模式"
       else
@@ -1986,7 +2039,7 @@ EOF
       fi
       press_any_key
       ;;
-    6)
+    7)
       rm -f "$OUTBOUND_FILE"
       stop_turn2socks 2>/dev/null || true
       log "已恢复原生直连出站"
@@ -2358,15 +2411,21 @@ EOF
       append_outbound '    { "protocol": "freedom", "tag": "direct" }'
       append_outbound "$warp_block"
     fi
-  elif [ "$out_type" = "socks" ] || [ "$out_type" = "http" ]; then
+  elif [ "$out_type" = "socks" ] || [ "$out_type" = "http" ] || [ "$out_type" = "https" ]; then
     active_outbound_tag="proxy-out"
-    local p_h p_p p_u p_pass
+    local p_h p_p p_u p_pass p_sni p_sha
     p_h="$(grep '^HOST=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
+    p_h="$(normalize_host "$p_h")"
+    p_h="${p_h#[}"; p_h="${p_h%]}"
     p_p="$(grep '^PORT=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     p_u="$(grep '^USER=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     p_pass="$(grep '^PASS=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
+    p_sni="$(grep '^SNI=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2- || true)"
+    p_sni="$(normalize_host "$p_sni")"
+    p_sni="${p_sni#[}"; p_sni="${p_sni%]}"
+    p_sha="$(grep '^CERT_SHA256=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2- | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
     if ! [[ "$p_p" =~ ^[0-9]+$ ]] || [ "$p_p" -lt 1 ] || [ "$p_p" -gt 65535 ]; then
-      p_p=1080
+      [ "$out_type" = "https" ] && p_p=443 || p_p=1080
     fi
     local u_block=""
     if [ -n "$p_u" ]; then
@@ -2376,14 +2435,38 @@ EOF
       u_block=', "users": [{ "user": "'"$esc_u"'", "pass": "'"$esc_pass"'" }]'
     fi
 
-    local esc_h
+    local esc_h xray_proto="$out_type" tls_stream=""
     esc_h="$(escape_json "$p_h")"
+    if [ "$out_type" = "https" ]; then
+      xray_proto="http"
+      local tls_fields="" eff_sni=""
+      if [ -n "$p_sni" ]; then
+        eff_sni="$p_sni"
+      elif ! is_valid_ip "$p_h"; then
+        eff_sni="$p_h"
+      fi
+      if [ -n "$eff_sni" ] && ! is_valid_ip "$eff_sni"; then
+        local esc_sni
+        esc_sni="$(escape_json "$eff_sni")"
+        tls_fields='"serverName": "'"$esc_sni"'"'
+      fi
+      if [[ "$p_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        [ -n "$tls_fields" ] && tls_fields="${tls_fields}, "
+        tls_fields="${tls_fields}\"pinnedPeerCertSha256\": \"${p_sha}\""
+      fi
+      tls_stream=',
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": { '"$tls_fields"' }
+      }'
+    fi
     local proxy_block='    {
       "tag": "proxy-out",
-      "protocol": "'"$out_type"'",
+      "protocol": "'"$xray_proto"'",
       "settings": {
         "servers": [{ "address": "'"$esc_h"'", "port": '"$p_p"''"$u_block"' }]
-      }
+      }'"$tls_stream"'
     }'
     if [ "$out_route_mode" = "global" ]; then
       append_outbound "$proxy_block"
