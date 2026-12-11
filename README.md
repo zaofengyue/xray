@@ -105,12 +105,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zaofengyue/xray/main/xray.sh
 | `ARGO_AUTH` | 空 | 固定隧道 Token 凭证 |
 | `ARGO_PORT` | `8001` | Argo 内部多协议智能聚合分流端口 (容器内部回环端口) |
 | `ARGO_PROTOCOL` | `auto` | cloudflared 回源协议 (可选 `auto`、`http2` 或 `quic`) |
-| `CF_PREFER_HOST` | 优选池自动测速 | Cloudflare 优选 IP 或优选域名 |
+| `CF_PREFER_HOST` | `www.visa.com.tw` (内置池首节点) | Cloudflare 优选 IP 或优选域名 |
 
 ### 3. PaaS 直连与 xhttp CDN 加速配置
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `ENABLE_DIRECT_WS` | `false` (禁用) | 主 HTTP 端口直连分流开关。若使用 PaaS 自带 HTTPS 域名直连，或使用 AWS CloudFront 回源主端口，设为 `true` 即可在主端口对外分流 `/vless-xhttp` 与 `/vless-ws` |
+| `ENABLE_DIRECT_WS` | `false` (禁用) | 主 HTTP 端口直连分流开关。若使用 PaaS 自带 HTTPS 域名直连，或使用 AWS CloudFront 回源主端口，设为 `true` 即可在主端口对外分流 xhttp（默认 `/api/v1/stream`）与 WS（默认 `/api/v1/sync`、`/api/v1/events`、`/api/v1/push`，支持通过 `XHTTP_PATH` / `WS_PATH_VLESS` / `WS_PATH_VMESS` / `WS_PATH_TROJAN` 自定义） |
 | `XHTTP_DOWN_DOMAIN` | 空 | xhttp 下行 CDN 域名 (例如配置 AWS CloudFront 域名 `xxxx.cloudfront.net` 进行下行大带宽回国加速) |
 | `XHTTP_DOWN_HOST` | 留空同上 | xhttp 下行 SNI / Host 伪装头 |
 | `XHTTP_DOWN_MODE` | 空 (同源走 Argo) | xhttp 下行分离策略：留空同源走 Cloudflare，填 `reality` 下行直连复用 Reality 端口（需配 `REALITY_PORT`），填 `cdn` 下行切换第三方 CDN |
@@ -132,6 +132,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zaofengyue/xray/main/xray.sh
 | `KOMARI_TOKEN` | 空 | Komari 探针密钥 Token |
 | `TG_BOT_TOKEN` | 空 | Telegram Bot Token (用于推送部署就绪通知) |
 | `TG_CHAT_ID` | 空 | Telegram Chat ID |
-| `SHOW_LOG` | `true` | 是否在控制台打印订阅信息 |
+| `SHOW_LOG` | `true` | 是否打印运行与订阅日志；填 `false` 开启静默伪装日志模式（仅输出 `Service listening on port ...`） |
 | `LOG_CLEAR_MINUTES` | `2` | 控制台敏感信息保留时间 (分钟)，`0` 为不清理 |
 | `XRAY_IDLE_TIMEOUT` | `300` | 单连接无流量空闲断开超时时间 (秒)，`0` 表示不启用空闲断开 |

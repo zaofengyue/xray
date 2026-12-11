@@ -227,7 +227,7 @@
           <div class="field">
             <label for="field-cf-prefer">Cloudflare 优选域名 / IP</label>
             <div class="field-input-row">
-              <input type="text" id="field-cf-prefer" placeholder="默认内置候选池自测（推荐留空）">
+              <input type="text" id="field-cf-prefer" placeholder="默认 www.visa.com.tw（推荐留空）">
               <button type="button" class="btn-mini" id="gen-cf-prefer">随机</button>
             </div>
             <span class="desc">CF_PREFER_HOST</span>
@@ -455,7 +455,7 @@
   }
 
   function formatEnvVal(v){
-    const s = String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$').replace(/`/g, '\\`');
+    const s = String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     return `"${s}"`;
   }
 

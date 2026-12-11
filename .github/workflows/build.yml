@@ -42,8 +42,9 @@ jobs:
         run: |
           javascript-obfuscator nodejs/index.js \
             --output index.obf.js \
+            --target node \
             --compact true \
-            --self-defending true \
+            --self-defending false \
             --identifier-names-generator hexadecimal \
             --string-array true \
             --string-array-encoding 'base64' \
@@ -54,6 +55,7 @@ jobs:
             --split-strings-chunk-length 10 \
             --transform-object-keys true \
             --dead-code-injection false
+          node --check index.obf.js
 
       - name: Setup Go
         uses: actions/setup-go@v5

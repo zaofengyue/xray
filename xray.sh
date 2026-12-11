@@ -1638,7 +1638,9 @@ menu_domain_cert() {
           if "$ACME_HOME/acme.sh" --home "$ACME_HOME" --renew -d "$domain" --force --standalone --httpport 80; then
             "$ACME_HOME/acme.sh" --home "$ACME_HOME" --install-cert -d "$domain" \
               --key-file "$DOMAIN_CERT_DIR/$domain/key.pem" \
-              --fullchain-file "$DOMAIN_CERT_DIR/$domain/cert.pem" >/dev/null 2>&1
+              --fullchain-file "$DOMAIN_CERT_DIR/$domain/cert.pem" \
+              --reloadcmd "pkill -f '$BIN_DIR/xray' 2>/dev/null || true" >/dev/null 2>&1
+            chmod 600 "$DOMAIN_CERT_DIR/$domain/key.pem"
             log "证书续期并挂载成功！"
             do_restart
           else
@@ -2500,6 +2502,9 @@ generate_sub() {
   argo_domain="$(get_val ARGO_DOMAIN)"
   pub_ip="$(get_public_ip)"
   name="$(get_node_name_prefix)"
+  local name_url name_esc
+  name_url="$(url_encode "$name")"
+  name_esc="$(escape_json "$name")"
   reality_sid="$(get_reality_short_id)"
   trojan_pass="$(get_trojan_pass)"
 
@@ -2546,9 +2551,9 @@ generate_sub() {
       xh_extra_param="&extra=${extra_enc}"
     fi
 
-    links+=("vless://${uuid}@${prefer_host}:443?encryption=none&security=tls&type=xhttp&host=${argo_domain}&path=%2Fvless-xhttp&mode=packet-up&sni=${argo_domain}${xh_extra_param}#${n_argo_xh}")
-    clash_names+=("\"${n_argo_xh}\"")
-    clash_proxies+=("  - name: \"${n_argo_xh}\"
+    links+=("vless://${uuid}@${prefer_host}:443?encryption=none&security=tls&type=xhttp&host=${argo_domain}&path=%2Fvless-xhttp&mode=packet-up&sni=${argo_domain}${xh_extra_param}#${name_url}-Argo-xhttp")
+    clash_names+=("\"${name_esc}-Argo-xhttp\"")
+    clash_proxies+=("  - name: \"${name_esc}-Argo-xhttp\"
     type: vless
     server: ${prefer_host}
     port: 443
@@ -2563,10 +2568,9 @@ generate_sub() {
       mode: packet-up")
 
     # VLESS-WS
-    local n_argo_vless="${name}-Argo-VLESS"
-    links+=("vless://${uuid}@${prefer_host}:443?encryption=none&security=tls&type=ws&host=${argo_domain}&path=%2Fvless-ws&sni=${argo_domain}#${n_argo_vless}")
-    clash_names+=("\"${n_argo_vless}\"")
-    clash_proxies+=("  - name: \"${n_argo_vless}\"
+    links+=("vless://${uuid}@${prefer_host}:443?encryption=none&security=tls&type=ws&host=${argo_domain}&path=%2Fvless-ws&sni=${argo_domain}#${name_url}-Argo-VLESS")
+    clash_names+=("\"${name_esc}-Argo-VLESS\"")
+    clash_proxies+=("  - name: \"${name_esc}-Argo-VLESS\"
     type: vless
     server: ${prefer_host}
     port: 443
@@ -2581,12 +2585,11 @@ generate_sub() {
         Host: ${argo_domain}")
 
     # VMess-WS
-    local n_argo_vmess="${name}-Argo-VMess"
     local vm_json
-    vm_json="$(printf '{\"v\":\"2\",\"ps\":\"%s\",\"add\":\"%s\",\"port\":\"443\",\"id\":\"%s\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"none\",\"host\":\"%s\",\"path\":\"/vmess-ws\",\"tls\":\"tls\",\"sni\":\"%s\"}' "$n_argo_vmess" "$prefer_host" "$uuid" "$argo_domain" "$argo_domain")"
+    vm_json="$(printf '{\"v\":\"2\",\"ps\":\"%s\",\"add\":\"%s\",\"port\":\"443\",\"id\":\"%s\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"none\",\"host\":\"%s\",\"path\":\"/vmess-ws\",\"tls\":\"tls\",\"sni\":\"%s\"}' "${name_esc}-Argo-VMess" "$prefer_host" "$uuid" "$argo_domain" "$argo_domain")"
     links+=("vmess://$(b64 "$vm_json")")
-    clash_names+=("\"${n_argo_vmess}\"")
-    clash_proxies+=("  - name: \"${n_argo_vmess}\"
+    clash_names+=("\"${name_esc}-Argo-VMess\"")
+    clash_proxies+=("  - name: \"${name_esc}-Argo-VMess\"
     type: vmess
     server: ${prefer_host}
     port: 443
@@ -2603,10 +2606,9 @@ generate_sub() {
         Host: ${argo_domain}")
 
     # Trojan-WS
-    local n_argo_tr="${name}-Argo-Trojan"
-    links+=("trojan://${trojan_pass}@${prefer_host}:443?security=tls&type=ws&host=${argo_domain}&path=%2Ftrojan-ws&sni=${argo_domain}#${n_argo_tr}")
-    clash_names+=("\"${n_argo_tr}\"")
-    clash_proxies+=("  - name: \"${n_argo_tr}\"
+    links+=("trojan://${trojan_pass}@${prefer_host}:443?security=tls&type=ws&host=${argo_domain}&path=%2Ftrojan-ws&sni=${argo_domain}#${name_url}-Argo-Trojan")
+    clash_names+=("\"${name_esc}-Argo-Trojan\"")
+    clash_proxies+=("  - name: \"${name_esc}-Argo-Trojan\"
     type: trojan
     server: ${prefer_host}
     port: 443
@@ -2625,10 +2627,9 @@ generate_sub() {
   if [ -n "$reality_port" ] && [ -n "$reality_pub" ] && [ -n "$node_host" ]; then
     local r_host="${node_host#[}"
     r_host="${r_host%]}"
-    local n_r_tcp="${name}-Reality-TCP"
-    links+=("vless://${uuid}@${node_host}:${reality_port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${reality_domain}&fp=chrome&pbk=${reality_pub}&sid=${reality_sid}&type=tcp#${n_r_tcp}")
-    clash_names+=("\"${n_r_tcp}\"")
-    clash_proxies+=("  - name: \"${n_r_tcp}\"
+    links+=("vless://${uuid}@${node_host}:${reality_port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${reality_domain}&fp=chrome&pbk=${reality_pub}&sid=${reality_sid}&type=tcp#${name_url}-Reality-TCP")
+    clash_names+=("\"${name_esc}-Reality-TCP\"")
+    clash_proxies+=("  - name: \"${name_esc}-Reality-TCP\"
     type: vless
     server: ${r_host}
     port: ${reality_port}
@@ -2648,10 +2649,9 @@ generate_sub() {
   if [ -n "$xhttp_port" ] && [ -n "$reality_pub" ] && [ -n "$node_host" ]; then
     local rx_host="${node_host#[}"
     rx_host="${rx_host%]}"
-    local n_r_xh="${name}-Reality-xhttp"
-    links+=("vless://${uuid}@${node_host}:${xhttp_port}?encryption=none&security=reality&sni=${reality_domain}&fp=chrome&pbk=${reality_pub}&sid=${reality_sid}&type=xhttp&path=%2Fvless-xhttp&mode=auto#${n_r_xh}")
-    clash_names+=("\"${n_r_xh}\"")
-    clash_proxies+=("  - name: \"${n_r_xh}\"
+    links+=("vless://${uuid}@${node_host}:${xhttp_port}?encryption=none&security=reality&sni=${reality_domain}&fp=chrome&pbk=${reality_pub}&sid=${reality_sid}&type=xhttp&path=%2Fvless-xhttp&mode=auto#${name_url}-Reality-xhttp")
+    clash_names+=("\"${name_esc}-Reality-xhttp\"")
+    clash_proxies+=("  - name: \"${name_esc}-Reality-xhttp\"
     type: vless
     server: ${rx_host}
     port: ${xhttp_port}
@@ -2677,12 +2677,11 @@ generate_sub() {
   if [ -n "$ss_port" ] && [ -n "$node_host" ]; then
     local ss_uinfo
     ss_uinfo="$(b64_urlsafe "2022-blake3-aes-128-gcm:${ss_pass}")"
-    local n_ss="${name}-SS-2022"
-    links+=("ss://${ss_uinfo}@${node_host}:${ss_port}#${n_ss}")
+    links+=("ss://${ss_uinfo}@${node_host}:${ss_port}#${name_url}-SS-2022")
     local s_host="${node_host#[}"
     s_host="${s_host%]}"
-    clash_names+=("\"${n_ss}\"")
-    clash_proxies+=("  - name: \"${n_ss}\"
+    clash_names+=("\"${name_esc}-SS-2022\"")
+    clash_proxies+=("  - name: \"${name_esc}-SS-2022\"
     type: ss
     server: ${s_host}
     port: ${ss_port}
@@ -2698,15 +2697,14 @@ generate_sub() {
   if [ -n "$s5_port" ] && [ -n "$node_host" ]; then
     local s_host="${node_host#[}"
     s_host="${s_host%]}"
-    local n_s5="${name}-Socks5"
     # 订阅内使用 v2rayN/v2rayNG/Shadowrocket 通用的 socks://base64(user:pass)@host:port 格式
     local s5_cred
     s5_cred="$(b64 "${s5_user}:${s5_pass}")"
-    links+=("socks://${s5_cred}@${node_host}:${s5_port}#${n_s5}")
+    links+=("socks://${s5_cred}@${node_host}:${s5_port}#${name_url}-Socks5")
     echo "tg://socks?server=${s_host}&port=${s5_port}&user=${s5_user}&pass=${s5_pass}" > "$TG_S5_FILE"
     chmod 600 "$TG_S5_FILE" 2>/dev/null || true
-    clash_names+=("\"${n_s5}\"")
-    clash_proxies+=("  - name: \"${n_s5}\"
+    clash_names+=("\"${name_esc}-Socks5\"")
+    clash_proxies+=("  - name: \"${name_esc}-Socks5\"
     type: socks5
     server: ${s_host}
     port: ${s5_port}
@@ -2734,7 +2732,6 @@ generate_sub() {
         tr_pin="$(openssl x509 -in "$self_cert" -outform der 2>/dev/null | sha256sum 2>/dev/null | cut -d' ' -f1 || true)"
       fi
     fi
-    local n_tr="${name}-Trojan-TCP"
     local tr_link="trojan://${trojan_pass}@${node_host}:${trojan_port}?security=tls&sni=${tr_sni}"
     if [ "$tr_insec" = "1" ]; then
       if [ -n "$tr_pin" ]; then
@@ -2743,12 +2740,12 @@ generate_sub() {
         tr_link="${tr_link}&allowInsecure=1"
       fi
     fi
-    tr_link="${tr_link}#${n_tr}"
+    tr_link="${tr_link}#${name_url}-Trojan-TCP"
     links+=("$tr_link")
     local tr_host="${node_host#[}"
     tr_host="${tr_host%]}"
-    clash_names+=("\"${n_tr}\"")
-    clash_proxies+=("  - name: \"${n_tr}\"
+    clash_names+=("\"${name_esc}-Trojan-TCP\"")
+    clash_proxies+=("  - name: \"${name_esc}-Trojan-TCP\"
     type: trojan
     server: ${tr_host}
     port: ${trojan_port}
@@ -2908,10 +2905,13 @@ start_komari() {
       *) km_dom="https://${km_dom}" ;;
     esac
     local km_conf="$STATE_DIR/komari.json"
+    local km_dom_esc km_tok_esc
+    km_dom_esc="$(escape_json "$km_dom")"
+    km_tok_esc="$(escape_json "$km_tok")"
     cat > "$km_conf" << EOF
 {
-  "endpoint": "${km_dom}",
-  "token": "${km_tok}",
+  "endpoint": "${km_dom_esc}",
+  "token": "${km_tok_esc}",
   "disable_web_ssh": true,
   "disable_auto_update": true
 }
@@ -3183,6 +3183,10 @@ exec /bin/bash \"\$TARGET\" ${subcmd} \"\$@\""
 
   create_shortcut_bin "xr" ""
   create_shortcut_bin "xray" ""
+  create_shortcut_bin "xray-sub" "sub"
+  create_shortcut_bin "xray-log" "log"
+  create_shortcut_bin "xray-del" "del"
+  create_shortcut_bin "xray-rollback" "rollback"
 
   # 3. 环境变量 PATH 安全补充（绝不新建破坏 Debian/Ubuntu 机制的 ~/.bash_profile）
   if [ -f "$HOME_DIR/.bashrc" ] && ! grep -q "/usr/local/bin" "$HOME_DIR/.bashrc" 2>/dev/null; then
@@ -3518,10 +3522,12 @@ has_install_env_vars() {
   case "$(printf '%s:%s' "${AUTO_INSTALL:-}" "${NON_INTERACTIVE:-}" | tr '[:upper:]' '[:lower:]')" in
     *true*|*1*) return 0 ;;
   esac
-  [ -n "${UUID:-}${PUBLIC_IP:-}${CUSTOM_PUBLIC_IP:-}${IP:-}${SERVER_DOMAIN:-}${DISABLE_ARGO:-}${ARGO_DOMAIN:-}${ARGO_AUTH:-}${ARGO_PORT:-}${ARGO_PROTOCOL:-}${CF_PREFER_HOST:-}${REALITY_PORT:-}${XHTTP_PORT:-}${REALITY_DOMAIN:-}${SS_PORT:-}${SS_PASS:-}${S5_PORT:-}${S5_USER:-}${S5_PASS:-}${TROJAN_PORT:-}${TROJAN_PASS:-}${KOMARI_DOMAIN:-}${KOMARI_TOKEN:-}${XHTTP_DOWN_MODE:-}${XHTTP_DOWN_DOMAIN:-}${XHTTP_DOWN_HOST:-}${USE_GHPROXY:-}" ]
+  local eff_name=""
+  [ -z "${WSL_DISTRO_NAME:-}" ] && eff_name="${NAME:-}"
+  [ -n "${UUID:-}${eff_name}${NODE_NAME:-}${PUBLIC_IP:-}${CUSTOM_PUBLIC_IP:-}${IP:-}${SERVER_DOMAIN:-}${DISABLE_ARGO:-}${ARGO_DOMAIN:-}${ARGO_AUTH:-}${ARGO_PORT:-}${ARGO_PROTOCOL:-}${CF_PREFER_HOST:-}${REALITY_PORT:-}${XHTTP_PORT:-}${REALITY_DOMAIN:-}${SS_PORT:-}${SS_PASS:-}${S5_PORT:-}${S5_USER:-}${S5_PASS:-}${TROJAN_PORT:-}${TROJAN_PASS:-}${KOMARI_DOMAIN:-}${KOMARI_TOKEN:-}${XHTTP_DOWN_MODE:-}${XHTTP_DOWN_DOMAIN:-}${XHTTP_DOWN_HOST:-}${USE_GHPROXY:-}" ]
 }
 
-# 解析环境变量中的端口：已显式传入则校验（'0' 或空串表示禁用）；未传入时 auto 生成随机高位端口、off 保持禁用
+# 解析环境变量中的端口：已显式传入则校验（'0' 或空串表示禁用，'auto' 分配随机高位端口）；未传入时默认保持禁用
 _resolve_env_port() {
   local var_name="$1" default_mode="$2" argo_p="${3:-8001}"
   if [ -n "${!var_name+x}" ]; then
@@ -3531,7 +3537,11 @@ _resolve_env_port() {
       echo ""
       return 0
     fi
-    is_valid_port "$val" || die "环境变量 ${var_name}='${val}' 无效（必须为 1-65535 整数，或填 0 关闭）"
+    if [ "$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')" = "auto" ]; then
+      get_random_high_port
+      return 0
+    fi
+    is_valid_port "$val" || die "环境变量 ${var_name}='${val}' 无效（必须为 1-65535 整数、auto 或 0）"
     case "$val" in
       10000|10001|10002|10003|10808) die "环境变量 ${var_name}=${val} 与脚本内部保留端口冲突" ;;
     esac
@@ -3596,8 +3606,12 @@ do_install_env() {
     in_uuid="$(get_uuid)"
   fi
 
-  if [ -n "${NAME:-}" ]; then
-    in_name="$(printf '%s' "$NAME" | tr -d '\r\n"' | tr -d "'")"
+  local raw_name="${NODE_NAME:-}"
+  if [ -z "$raw_name" ] && [ -z "${WSL_DISTRO_NAME:-}" ]; then
+    raw_name="${NAME:-}"
+  fi
+  if [ -n "$raw_name" ]; then
+    in_name="$(printf '%s' "$raw_name" | tr -d '\r\n"' | tr -d "'")"
   else
     in_name="$(get_node_name_prefix)"
   fi
@@ -3627,16 +3641,35 @@ do_install_env() {
     fi
   fi
 
-  # 先占位显式指定端口，再为未指定的默认协议分配不冲突的高位端口
-  [ -n "${REALITY_PORT+x}" ] && { in_reality_port="$(_resolve_env_port REALITY_PORT off "$in_argo_port")" || exit 1; }
-  [ -n "${XHTTP_PORT+x}" ]   && { in_xhttp_port="$(_resolve_env_port XHTTP_PORT off "$in_argo_port")" || exit 1; }
-  [ -n "${SS_PORT+x}" ]      && { in_ss_port="$(_resolve_env_port SS_PORT off "$in_argo_port")" || exit 1; }
-  [ -n "${S5_PORT+x}" ]      && { in_s5_port="$(_resolve_env_port S5_PORT off "$in_argo_port")" || exit 1; }
-  [ -n "${TROJAN_PORT+x}" ]  && { in_trojan_port="$(_resolve_env_port TROJAN_PORT off "$in_argo_port")" || exit 1; }
-
-  [ -z "${REALITY_PORT+x}" ] && { in_reality_port="$(_resolve_env_port REALITY_PORT auto "$in_argo_port")" || exit 1; }
-  [ -z "${XHTTP_PORT+x}" ]   && { in_xhttp_port="$(_resolve_env_port XHTTP_PORT auto "$in_argo_port")" || exit 1; }
-  [ -z "${SS_PORT+x}" ]      && { in_ss_port="$(_resolve_env_port SS_PORT auto "$in_argo_port")" || exit 1; }
+  # 无交互模式下统一遵循“填写端口即开启，留空不开启”（显式传 auto 时分配不冲突随机高位端口）
+  # 先占位显式数字端口，再处理显式 auto 端口，避免随机端口与手动端口冲突
+  local _v _v_low
+  for _v in REALITY_PORT XHTTP_PORT SS_PORT S5_PORT TROJAN_PORT; do
+    if [ -n "${!_v+x}" ]; then
+      _v_low="$(printf '%s' "${!_v}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+      [ "$_v_low" = "auto" ] && continue
+      case "$_v" in
+        REALITY_PORT) in_reality_port="$(_resolve_env_port REALITY_PORT off "$in_argo_port")" || exit 1 ;;
+        XHTTP_PORT)   in_xhttp_port="$(_resolve_env_port XHTTP_PORT off "$in_argo_port")" || exit 1 ;;
+        SS_PORT)      in_ss_port="$(_resolve_env_port SS_PORT off "$in_argo_port")" || exit 1 ;;
+        S5_PORT)      in_s5_port="$(_resolve_env_port S5_PORT off "$in_argo_port")" || exit 1 ;;
+        TROJAN_PORT)  in_trojan_port="$(_resolve_env_port TROJAN_PORT off "$in_argo_port")" || exit 1 ;;
+      esac
+    fi
+  done
+  for _v in REALITY_PORT XHTTP_PORT SS_PORT S5_PORT TROJAN_PORT; do
+    if [ -n "${!_v+x}" ]; then
+      _v_low="$(printf '%s' "${!_v}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+      [ "$_v_low" != "auto" ] && continue
+      case "$_v" in
+        REALITY_PORT) in_reality_port="$(_resolve_env_port REALITY_PORT off "$in_argo_port")" || exit 1 ;;
+        XHTTP_PORT)   in_xhttp_port="$(_resolve_env_port XHTTP_PORT off "$in_argo_port")" || exit 1 ;;
+        SS_PORT)      in_ss_port="$(_resolve_env_port SS_PORT off "$in_argo_port")" || exit 1 ;;
+        S5_PORT)      in_s5_port="$(_resolve_env_port S5_PORT off "$in_argo_port")" || exit 1 ;;
+        TROJAN_PORT)  in_trojan_port="$(_resolve_env_port TROJAN_PORT off "$in_argo_port")" || exit 1 ;;
+      esac
+    fi
+  done
 
   in_reality_domain="$(printf '%s' "${REALITY_DOMAIN:-www.iij.ad.jp}" | tr -d '[:space:]')"
   in_reality_domain="${in_reality_domain:-www.iij.ad.jp}"
@@ -3647,7 +3680,7 @@ do_install_env() {
   [ -n "${S5_PASS:-}" ] && set_val S5_PASS "$(printf '%s' "$S5_PASS" | tr -d '[:space:]"' | tr -d "'")"
   read -r in_s5_user in_s5_pass <<< "$(get_socks5_creds)"
 
-  if [ -n "$in_trojan_port" ] && [ -n "${TROJAN_PASS:-}" ]; then
+  if [ -n "${TROJAN_PASS:-}" ]; then
     local clean_tp
     clean_tp="$(printf '%s' "$TROJAN_PASS" | tr -d '[:space:]@#/?&:"' | tr -d "'")"
     [ -n "$clean_tp" ] && set_val TROJAN_PASS "$clean_tp"

@@ -55,6 +55,15 @@ const net    = require('net');
 const path   = require('path');
 const tls    = require('tls');
 
+const SILENT_MODE = (PRESET_SHOW_LOG || process.env.SHOW_LOG || 'true').trim().toLowerCase() === 'false';
+const rawLog = console.log.bind(console);
+const rawError = console.error.bind(console);
+if (SILENT_MODE) {
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+}
+
 // ──────────────────────────────────────────────
 // 全局异常防御与安全退出守护
 // ──────────────────────────────────────────────
@@ -117,14 +126,14 @@ function resolveCoreDir() {
   const candidates = isLinux
     ? [
         '/opt/xray-core',
-        path.join(home, '.xray-core'),
-        path.join(process.cwd(), '.xray-core'),
-        path.join(os.tmpdir(), `xray-core-${uid}`)
+        path.join(home, '.runtime'),
+        path.join(process.cwd(), '.runtime'),
+        path.join(os.tmpdir(), `app-runtime-${uid}`)
       ]
     : [
-        path.join(process.cwd(), '.xray-core'),
-        path.join(home, '.xray-core'),
-        path.join(os.tmpdir(), `xray-core-${uid}`)
+        path.join(process.cwd(), '.runtime'),
+        path.join(home, '.runtime'),
+        path.join(os.tmpdir(), `app-runtime-${uid}`)
       ];
 
   for (const dir of candidates) {
@@ -146,11 +155,17 @@ function resolveCoreDir() {
       return dir;
     } catch {}
   }
-  return path.join(os.tmpdir(), 'xray-core');
+  const fallbackDir = path.join(os.tmpdir(), `app-runtime-${uid}`);
+  try { fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 }); } catch {}
+  return fallbackDir;
 }
 
-function resolveAssetDir(coreDir) {
+function resolveAssetDir(coreDir, xrayBinPath = '') {
   if (fs.existsSync(path.join(coreDir, 'geoip.dat'))) return coreDir;
+  if (xrayBinPath && path.isAbsolute(xrayBinPath)) {
+    const binDir = path.dirname(xrayBinPath);
+    if (fs.existsSync(path.join(binDir, 'geoip.dat'))) return binDir;
+  }
   if (os.platform() === 'linux') {
     for (const ad of ['/opt/xray-core', '/usr/local/share/xray', '/usr/share/xray']) {
       if (fs.existsSync(path.join(ad, 'geoip.dat'))) return ad;
@@ -164,13 +179,30 @@ const CORE_DIR = resolveCoreDir();
 const ASSET_DIR = resolveAssetDir(CORE_DIR);
 process.env.XRAY_LOCATION_ASSET = ASSET_DIR; // 确保在非 root 降级目录时依然能正确载入 geoip.dat / geosite.dat
 
-const SUB_FILE          = path.join(CORE_DIR, 'sub.txt');
-const UUID_FILE         = fs.existsSync(path.join(HOME, 'uuid.txt')) ? path.join(HOME, 'uuid.txt') : path.join(CORE_DIR, '.session.key');
-const SUB_TOKEN_FILE    = fs.existsSync(path.join(HOME, 'sub-token.txt')) ? path.join(HOME, 'sub-token.txt') : path.join(CORE_DIR, '.sub-token');
-const SS_PASS_FILE      = fs.existsSync(path.join(HOME, 'ss-pass.txt')) ? path.join(HOME, 'ss-pass.txt') : path.join(CORE_DIR, '.ss-pass');
-const S5_CREDS_FILE     = fs.existsSync(path.join(HOME, 's5-creds.json')) ? path.join(HOME, 's5-creds.json') : path.join(CORE_DIR, '.s5-creds.json');
-const CONFIG_FILE       = path.join(CORE_DIR, '.config.json');
-const REALITY_KEY_FILE  = fs.existsSync(path.join(HOME, 'reality-keys.json')) ? path.join(HOME, 'reality-keys.json') : path.join(CORE_DIR, '.reality-keys.json');
+function resolvePersistFile(homeName, hiddenName) {
+  const homePath = path.join(HOME, homeName);
+  if (fs.existsSync(homePath)) return homePath;
+  const target = path.join(CORE_DIR, hiddenName);
+  if (!fs.existsSync(target)) {
+    for (const legacyDir of [path.join(HOME, '.xray-core'), path.join(process.cwd(), '.xray-core')]) {
+      const legacyFile = path.join(legacyDir, hiddenName);
+      if (legacyDir !== CORE_DIR && fs.existsSync(legacyFile)) {
+        try {
+          fs.copyFileSync(legacyFile, target);
+          if (os.platform() !== 'win32') fs.chmodSync(target, 0o600);
+          break;
+        } catch {}
+      }
+    }
+  }
+  return target;
+}
+
+const UUID_FILE         = resolvePersistFile('uuid.txt', '.session.key');
+const SUB_TOKEN_FILE    = resolvePersistFile('sub-token.txt', '.sub-token');
+const SS_PASS_FILE      = resolvePersistFile('ss-pass.txt', '.ss-pass');
+const S5_CREDS_FILE     = resolvePersistFile('s5-creds.json', '.s5-creds.json');
+const REALITY_KEY_FILE  = resolvePersistFile('reality-keys.json', '.reality-keys.json');
 const PID_FILE          = path.join(CORE_DIR, '.pids');
 const FAKE_UPTIME_FILE  = path.join(CORE_DIR, '.fake_uptime');
 
@@ -256,10 +288,17 @@ const KM_BIN_PATH       = path.join(CORE_DIR, KM_BIN_NAME);
 // ──────────────────────────────────────────────
 // 协议常量定义（单端口复用与内部流转接）
 // ──────────────────────────────────────────────
-const WS_PATH_VMESS     = '/vmess-ws';
-const WS_PATH_VLESS     = '/vless-ws';
-const WS_PATH_TROJAN    = '/trojan-ws';
-const XHTTP_PATH_VLESS  = '/vless-xhttp';
+function normalizeRoutePath(raw, fallback) {
+  const s = (raw || '').trim();
+  if (!s) return fallback;
+  const cleaned = '/' + s.replace(/^\/+/, '').replace(/\/+$/, '');
+  return cleaned === '/' ? fallback : cleaned;
+}
+
+const WS_PATH_VMESS     = normalizeRoutePath(process.env.WS_PATH_VMESS, '/api/v1/events');
+const WS_PATH_VLESS     = normalizeRoutePath(process.env.WS_PATH_VLESS, '/api/v1/sync');
+const WS_PATH_TROJAN    = normalizeRoutePath(process.env.WS_PATH_TROJAN, '/api/v1/push');
+const XHTTP_PATH_VLESS  = normalizeRoutePath(process.env.XHTTP_PATH, '/api/v1/stream');
 
 // Xray 内部入站端口映射
 const V_VMESS_PORT      = 10000;
@@ -902,12 +941,12 @@ async function prepareCloudflared() {
 
 async function prepareKomariAgent() {
   if (checkBinaryHealthy(KM_BIN_PATH, ['--version'])) return KM_BIN_PATH;
-  for (const sysBin of ['/usr/local/bin/komari-agent', 'komari-agent']) {
+  for (const sysBin of ['/opt/xray-core/metrics', '/usr/local/bin/metrics', '/usr/local/bin/komari-agent', 'komari-agent']) {
     if (checkBinaryHealthy(sysBin, ['--version'])) return sysBin;
   }
 
   const table = {
-    linux:  { x64: 'linux-amd64', arm64: 'linux-arm64', arm: 'linux-armv7' },
+    linux:  { x64: 'linux-amd64', arm64: 'linux-arm64', arm: 'linux-arm' },
     darwin: { x64: 'darwin-amd64', arm64: 'darwin-arm64' },
     win32:  { x64: 'windows-amd64.exe' }
   };
@@ -1253,7 +1292,7 @@ async function main() {
           network: 'xhttp',
           xhttpSettings: {
             path: XHTTP_PATH_VLESS,
-            mode: 'packet-up'
+            mode: 'auto'
           }
         }
       }
@@ -1335,6 +1374,13 @@ async function main() {
     });
   }
 
+  const activeAssetDir = resolveAssetDir(CORE_DIR, xrayBin);
+  process.env.XRAY_LOCATION_ASSET = activeAssetDir;
+  const hasGeoip = fs.existsSync(path.join(activeAssetDir, 'geoip.dat'));
+  const privateIpRules = hasGeoip
+    ? ['geoip:private']
+    : ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '::1/128', 'fc00::/7', 'fe80::/10'];
+
   const xrayConfig = {
     log: { loglevel: 'warning' },
     routing: {
@@ -1343,35 +1389,48 @@ async function main() {
         {
           type: 'field',
           outboundTag: 'block',
-          ip: ['geoip:private']
+          ip: privateIpRules
         }
       ]
     },
     inbounds,
     outbounds: [
-      { protocol: 'freedom', tag: 'direct' },
+      { protocol: 'freedom', tag: 'direct', settings: { domainStrategy: 'UseIP' } },
       { protocol: 'blackhole', tag: 'block' }
     ]
   };
 
-  secureWriteText(CONFIG_FILE, JSON.stringify(xrayConfig, null, 2));
+  const xrayConfigJson = JSON.stringify(xrayConfig);
 
-  // 校验 Xray 配置文件合法性
+  // 通过 stdin 内存管道预校验 Xray 配置合法性（不向磁盘写入明文 .config.json）
   try {
-    execFileSync(xrayBin, ['-test', '-config', CONFIG_FILE], { stdio: 'pipe' });
+    execFileSync(xrayBin, ['-test', '-config', 'stdin:'], {
+      input: xrayConfigJson,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: getSafeChildEnv({ XRAY_LOCATION_ASSET: activeAssetDir })
+    });
     console.log('[Xray] 配置预校验成功 (Syntax OK)');
   } catch (e) {
-    console.error(`[Xray] 配置校验失败: ${e.message}\n${(e.stdout||'')}${(e.stderr||'')}`);
+    if (SILENT_MODE) {
+      rawError('Service startup failed');
+    } else {
+      console.error(`[Xray] 配置校验失败: ${e.message}\n${(e.stdout||'')}${(e.stderr||'')}`);
+    }
     process.exit(1);
   }
 
-  // 启动 Xray 核心守护进程
+  // 启动 Xray 核心守护进程（无文件 stdin 内存喂入配置）
   superviseProcess('Xray-core', () => {
-    return spawn(xrayBin, ['run', '-config', CONFIG_FILE], {
+    const p = spawn(xrayBin, ['run', '-config', 'stdin:'], {
       argv0: os.platform() !== 'win32' ? 'node /app/worker.js' : undefined,
-      stdio: 'ignore',
-      env: getSafeChildEnv({ XRAY_LOCATION_ASSET: ASSET_DIR })
+      stdio: ['pipe', 'ignore', 'ignore'],
+      env: getSafeChildEnv({ XRAY_LOCATION_ASSET: activeAssetDir })
     });
+    if (p.stdin) {
+      p.stdin.on('error', () => {});
+      p.stdin.end(xrayConfigJson);
+    }
+    return p;
   });
 
   if (NEED_WS_XHTTP) {
@@ -1463,7 +1522,7 @@ async function main() {
           return res.end('');
         }
         res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
-        return res.end('Tunnel initializing, please retry in 5 seconds...');
+        return res.end('Service Unavailable');
       }
       res.writeHead(200, {
         'Content-Type': 'text/plain; charset=utf-8',
@@ -1472,8 +1531,14 @@ async function main() {
       return res.end(global.SUB_CONTENT || '');
     }
 
-    // C. 根路径与默认伪装网页
-    if (req.method === 'GET' || req.method === 'HEAD') {
+    // C. 健康检查接口
+    if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/health' || pathname === '/healthz')) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' });
+      return res.end(req.method === 'HEAD' ? undefined : 'ok');
+    }
+
+    // D. 根路径与默认伪装网页（未知路径返回正常 404）
+    if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/' || pathname === '/index.html')) {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'public, max-age=3600'
@@ -1500,6 +1565,10 @@ async function main() {
     }
 
     const proxy = net.connect(targetPort, '127.0.0.1', () => {
+      if (socket.destroyed) {
+        proxy.destroy();
+        return;
+      }
       const safeHeaders = Object.entries(req.headers)
         .filter(([k, v]) => !/[\r\n]/.test(k) && !/[\r\n]/.test(String(v)))
         .map(([k, v]) => `${k}: ${v}`)
@@ -1517,41 +1586,85 @@ async function main() {
       proxy.on('timeout', () => proxy.destroy());
     }
 
-    proxy.on('error', () => socket.destroy());
-    socket.on('error', () => proxy.destroy());
+    const cleanup = () => {
+      if (!socket.destroyed) socket.destroy();
+      if (!proxy.destroyed) proxy.destroy();
+    };
+    proxy.on('error', cleanup);
+    socket.on('error', cleanup);
+    proxy.on('close', cleanup);
+    socket.on('close', cleanup);
+  }
+
+  function listenWithFallback(server, port, host, onListening, onError) {
+    let activeHost = host;
+    server.on('error', (e) => {
+      if (activeHost === '::' && (e.code === 'EAFNOSUPPORT' || e.code === 'EADDRNOTAVAIL' || e.code === 'EINVAL')) {
+        activeHost = '0.0.0.0';
+        server.listen({ port, host: '0.0.0.0' });
+        return;
+      }
+      onError(e);
+    });
+    server.on('listening', () => onListening(activeHost));
+    const opts = host === '::' ? { port, host, ipv6Only: false } : { port, host };
+    server.listen(opts);
   }
 
   if (!DISABLE_ARGO) {
     const argoServer = http.createServer(handleHttp);
     argoServer.requestTimeout = 0;
-    argoServer.on('error', (e) => console.error(`[Argo] 内部服务异常: ${e.message}`));
     argoServer.on('upgrade', handleUpgrade);
 
-    const argoListenHost = XHTTP_DOWN_MODE === 'cdn' ? '0.0.0.0' : '127.0.0.1';
-    argoServer.listen(ARGO_PORT, argoListenHost, () => {
-      console.log(`[Argo] 多协议单端口复用引擎运行于 ${argoListenHost}:${ARGO_PORT}`);
-      if (argoListenHost === '0.0.0.0') {
-        console.warn(`[安全提醒] XHTTP_DOWN_MODE=cdn 模式下 Argo 端口监听 0.0.0.0:${ARGO_PORT} (明文 HTTP)，请确保仅供前置反代/CDN 访问或配置防火墙`);
-      }
-    });
+    const argoWantHost = XHTTP_DOWN_MODE === 'cdn' ? LISTEN_ADDR : '127.0.0.1';
+    listenWithFallback(
+      argoServer,
+      ARGO_PORT,
+      argoWantHost,
+      (boundHost) => {
+        console.log(`[Argo] 多协议单端口复用引擎运行于 ${boundHost}:${ARGO_PORT}`);
+        if (XHTTP_DOWN_MODE === 'cdn') {
+          console.warn(`[安全提醒] XHTTP_DOWN_MODE=cdn 模式下 Argo 端口监听 ${boundHost}:${ARGO_PORT} (明文 HTTP)，请确保仅供前置反代/CDN 访问或配置防火墙`);
+        }
+      },
+      (e) => console.error(`[Argo] 内部服务异常: ${e.message}`)
+    );
   }
 
   // 6. 启动外部直连主 HTTP 服务 (挂载 Web、订阅；显式开启 ENABLE_DIRECT_WS 时挂载 WS Upgrade)
   const mainServer = http.createServer(handleHttp);
   mainServer.requestTimeout = 0;
-  mainServer.on('error', (e) => console.error(`[HTTP] 主服务异常: ${e.message}`));
   if (ENABLE_DIRECT_WS) {
     mainServer.on('upgrade', handleUpgrade);
   }
-  mainServer.listen(INBOUND_PORT, '0.0.0.0', () => {
-    console.log(`[HTTP] Web 伪装站点与订阅服务已就绪: http://0.0.0.0:${INBOUND_PORT}`);
-    if (ENABLE_DIRECT_WS) {
-      console.log(`[Direct-WS] 主端口直连分流已启用 (${XHTTP_PATH_VLESS}, ${WS_PATH_VLESS}, ${WS_PATH_VMESS}, ${WS_PATH_TROJAN})，请配合 PaaS/CDN/反代 443 TLS 域名使用`);
+  listenWithFallback(
+    mainServer,
+    INBOUND_PORT,
+    LISTEN_ADDR,
+    (boundHost) => {
+      if (SILENT_MODE) {
+        rawLog(`Service listening on port ${INBOUND_PORT}`);
+      } else {
+        console.log(`[HTTP] Web 伪装站点与订阅服务已就绪: http://${boundHost === '::' ? '[::]' : boundHost}:${INBOUND_PORT}`);
+        if (ENABLE_DIRECT_WS) {
+          console.log(`[Direct-WS] 主端口直连分流已启用 (${XHTTP_PATH_VLESS}, ${WS_PATH_VLESS}, ${WS_PATH_VMESS}, ${WS_PATH_TROJAN})，请配合 PaaS/CDN/反代 443 TLS 域名使用`);
+        }
+        if (DISABLE_ARGO) {
+          console.warn('[安全提醒] DISABLE_ARGO 模式下主端口为明文 HTTP，若向公网暴露，建议配置反代或 TLS 证书');
+        }
+      }
+    },
+    (e) => {
+      if (SILENT_MODE) {
+        rawError('Service startup failed');
+      } else {
+        console.error(`[HTTP] 主服务异常: ${e.message}`);
+      }
+      if (e.code === 'EADDRINUSE' || e.code === 'EACCES') {
+        process.exit(1);
+      }
     }
-    if (DISABLE_ARGO) {
-      console.warn('[安全提醒] DISABLE_ARGO 模式下主端口为明文 HTTP，若向公网暴露，建议配置反代或 TLS 证书');
-    }
-  });
+  );
 
   // 7. 订阅生成器
   function buildSubscription(preferHost, currentHost) {
@@ -1662,16 +1775,13 @@ async function main() {
 
     // G. 直连 Socks5
     if (S5_PORT && formattedIp) {
-      const s5Info = Buffer.from(`${S5_USER}:${S5_PASS}`).toString('base64url');
+      const s5Info = Buffer.from(`${S5_USER}:${S5_PASS}`).toString('base64');
       list.push(`socks://${s5Info}@${formattedIp}:${S5_PORT}#${encodeURIComponent(name + '-Socks5')}`);
     }
 
     if (list.length > 0) {
       const b64 = Buffer.from(list.join('\n')).toString('base64');
       global.SUB_CONTENT = b64;
-      try {
-        secureWriteText(SUB_FILE, b64);
-      } catch {}
       return { b64, list };
     }
     return { b64: '', list: [] };

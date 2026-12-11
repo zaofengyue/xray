@@ -72,8 +72,11 @@ import uuid
 import zipfile
 from pathlib import Path
 
+SILENT_MODE = (CONF_SHOW_LOG or os.environ.get("SHOW_LOG", "true")).strip().lower() == "false"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("py-xray")
+logger = logging.getLogger("app")
+if SILENT_MODE:
+    logger.setLevel(logging.CRITICAL + 1)
 
 # ──────────────────────────────────────────────
 # 全局进程守护与安全退出
@@ -137,15 +140,15 @@ def resolve_core_dir() -> Path:
     candidates = (
         [
             Path("/opt/xray-core"),
-            home / ".xray-core",
-            Path.cwd() / ".xray-core",
-            tmp_base / f"xray-core-{uid}",
+            home / ".runtime",
+            Path.cwd() / ".runtime",
+            tmp_base / f"app-runtime-{uid}",
         ]
         if is_linux
         else [
-            Path.cwd() / ".xray-core",
-            home / ".xray-core",
-            tmp_base / f"xray-core-{uid}",
+            Path.cwd() / ".runtime",
+            home / ".runtime",
+            tmp_base / f"app-runtime-{uid}",
         ]
     )
     for c in candidates:
@@ -170,13 +173,20 @@ def resolve_core_dir() -> Path:
             return c
         except Exception:
             continue
-    fallback = tmp_base / "xray-core"
+    fallback = tmp_base / f"app-runtime-{uid}"
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 
-def resolve_asset_dir(core_dir: Path) -> Path:
+def resolve_asset_dir(core_dir: Path, xray_bin: Path = None) -> Path:
     if (core_dir / "geoip.dat").exists():
         return core_dir
+    if xray_bin:
+        try:
+            bin_dir = Path(xray_bin).resolve().parent
+            if (bin_dir / "geoip.dat").exists():
+                return bin_dir
+        except Exception:
+            pass
     if platform.system().lower() == "linux":
         for ad in [Path("/opt/xray-core"), Path("/usr/local/share/xray"), Path("/usr/share/xray")]:
             if (ad / "geoip.dat").exists():
@@ -188,13 +198,29 @@ CORE_DIR = resolve_core_dir()
 ASSET_DIR = resolve_asset_dir(CORE_DIR)
 os.environ["XRAY_LOCATION_ASSET"] = str(ASSET_DIR)
 
-UUID_FILE = (HOME_DIR / "uuid.txt") if (HOME_DIR / "uuid.txt").exists() else (CORE_DIR / ".session.key")
-SUB_TOKEN_FILE = (HOME_DIR / "sub-token.txt") if (HOME_DIR / "sub-token.txt").exists() else (CORE_DIR / ".sub-token")
-SS_PASS_FILE = (HOME_DIR / "ss-pass.txt") if (HOME_DIR / "ss-pass.txt").exists() else (CORE_DIR / ".ss-pass")
-S5_CREDS_FILE = (HOME_DIR / "s5-creds.json") if (HOME_DIR / "s5-creds.json").exists() else (CORE_DIR / ".s5-creds.json")
-CONFIG_FILE = CORE_DIR / ".config.json"
-REALITY_KEY_FILE = (HOME_DIR / "reality-keys.json") if (HOME_DIR / "reality-keys.json").exists() else (CORE_DIR / ".reality-keys.json")
-SUB_FILE = CORE_DIR / "sub.txt"
+def resolve_persist_file(home_name: str, hidden_name: str) -> Path:
+    hp = HOME_DIR / home_name
+    if hp.exists():
+        return hp
+    target = CORE_DIR / hidden_name
+    if not target.exists():
+        for legacy_dir in (HOME_DIR / ".xray-core", Path.cwd() / ".xray-core"):
+            legacy_file = legacy_dir / hidden_name
+            if legacy_dir != CORE_DIR and legacy_file.exists():
+                try:
+                    shutil.copy2(legacy_file, target)
+                    if platform.system().lower() != "windows":
+                        os.chmod(target, 0o600)
+                    break
+                except Exception:
+                    pass
+    return target
+
+UUID_FILE = resolve_persist_file("uuid.txt", ".session.key")
+SUB_TOKEN_FILE = resolve_persist_file("sub-token.txt", ".sub-token")
+SS_PASS_FILE = resolve_persist_file("ss-pass.txt", ".ss-pass")
+S5_CREDS_FILE = resolve_persist_file("s5-creds.json", ".s5-creds.json")
+REALITY_KEY_FILE = resolve_persist_file("reality-keys.json", ".reality-keys.json")
 PID_FILE = CORE_DIR / ".pids"
 FAKE_UPTIME_FILE = CORE_DIR / ".fake_uptime"
 pid_lock = threading.Lock()
@@ -328,7 +354,7 @@ def kill_stale_pids():
                     if platform.system().lower() == "linux":
                         try:
                             cmdline = Path(f"/proc/{pid}/cmdline").read_text(encoding="utf-8", errors="ignore")
-                            is_our_argv0 = bool(re.search(r"/app/(worker|bridge|metrics)\.js", cmdline, re.I))
+                            is_our_argv0 = bool(re.search(r"/app/(worker|bridge|metrics)\.(py|js)", cmdline, re.I))
                             is_in_core = f"{CORE_DIR}/" in cmdline
                             should_kill = is_our_argv0 or is_in_core
                         except Exception:
@@ -348,11 +374,18 @@ CF_BIN_PATH = CORE_DIR / CF_BIN_NAME
 KM_BIN_NAME = "metrics.exe" if platform.system().lower() == "windows" else "metrics"
 KM_BIN_PATH = CORE_DIR / KM_BIN_NAME
 
-# 协议常量
-WS_PATH_VMESS     = '/vmess-ws'
-WS_PATH_VLESS     = '/vless-ws'
-WS_PATH_TROJAN    = '/trojan-ws'
-XHTTP_PATH_VLESS  = '/vless-xhttp'
+def normalize_route_path(raw: str, fallback: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return fallback
+    cleaned = "/" + s.strip("/")
+    return fallback if cleaned == "/" else cleaned
+
+# 协议常量（默认中性 REST/WS 路径，支持环境变量覆盖）
+WS_PATH_VMESS     = normalize_route_path(os.environ.get("WS_PATH_VMESS", ""), "/api/v1/events")
+WS_PATH_VLESS     = normalize_route_path(os.environ.get("WS_PATH_VLESS", ""), "/api/v1/sync")
+WS_PATH_TROJAN    = normalize_route_path(os.environ.get("WS_PATH_TROJAN", ""), "/api/v1/push")
+XHTTP_PATH_VLESS  = normalize_route_path(os.environ.get("XHTTP_PATH", ""), "/api/v1/stream")
 
 V_VMESS_PORT      = 10000
 V_VLESS_PORT      = 10001
@@ -748,12 +781,16 @@ def prepare_cloudflared() -> Path:
 def prepare_komari_agent():
     if check_binary(KM_BIN_PATH, ["--version"]):
         return KM_BIN_PATH
-    p = shutil.which("komari-agent")
-    if p and check_binary(Path(p), ["--version"]):
-        return Path(p)
+    for cand in [Path("/opt/xray-core/metrics"), Path("/usr/local/bin/metrics"), Path("/usr/local/bin/komari-agent")]:
+        if check_binary(cand, ["--version"]):
+            return cand
+    for name in ("metrics", "komari-agent"):
+        p = shutil.which(name)
+        if p and check_binary(Path(p), ["--version"]):
+            return Path(p)
 
     table = {
-        "linux": {"x86_64": "linux-amd64", "amd64": "linux-amd64", "aarch64": "linux-arm64", "arm64": "linux-arm64"},
+        "linux": {"x86_64": "linux-amd64", "amd64": "linux-amd64", "aarch64": "linux-arm64", "arm64": "linux-arm64", "armv7l": "linux-arm", "armv6l": "linux-arm"},
         "darwin": {"x86_64": "darwin-amd64", "arm64": "darwin-arm64"},
         "windows": {"x86_64": "windows-amd64.exe", "amd64": "windows-amd64.exe"}
     }
@@ -774,7 +811,7 @@ def prepare_komari_agent():
 # ──────────────────────────────────────────────
 # 进程守护管理
 # ──────────────────────────────────────────────
-def supervise_process(tag: str, cmd: list, env: dict = None, executable: str = None):
+def supervise_process(tag: str, cmd: list, env: dict = None, executable: str = None, stdin_data: bytes = None):
     def runner():
         restart_count = 0
         while not is_shutting_down:
@@ -786,9 +823,22 @@ def supervise_process(tag: str, cmd: list, env: dict = None, executable: str = N
                     "stdout": subprocess.DEVNULL,
                     "stderr": subprocess.DEVNULL,
                 }
+                if stdin_data is not None:
+                    popen_kwargs["stdin"] = subprocess.PIPE
                 if executable and platform.system().lower() != "windows":
                     popen_kwargs["executable"] = executable
                 proc = subprocess.Popen(cmd, **popen_kwargs)
+                if stdin_data is not None and proc.stdin:
+                    try:
+                        proc.stdin.write(stdin_data)
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except Exception:
+                            pass
                 if proc.pid:
                     record_pid(proc.pid)
                 tracked_subprocesses.append(proc)
@@ -822,7 +872,9 @@ def setup_container_uptime():
         fd = os.open(fake, flags, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("0.00 0.00\n")
-        subprocess.run(["mount", "--bind", str(fake), "/proc/uptime"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        res = subprocess.run(["mount", "--bind", str(fake), "/proc/uptime"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode != 0:
+            return
         start_t = time.time()
         def worker():
             while not is_shutting_down:
@@ -1060,7 +1112,7 @@ def main():
                 "settings": {"clients": [{"id": UUID}], "decryption": "none"},
                 "streamSettings": {
                     "network": "xhttp",
-                    "xhttpSettings": {"path": XHTTP_PATH_VLESS, "mode": "packet-up"}
+                    "xhttpSettings": {"path": XHTTP_PATH_VLESS, "mode": "auto"}
                 }
             }
         ])
@@ -1129,6 +1181,15 @@ def main():
             }
         })
 
+    active_asset_dir = resolve_asset_dir(CORE_DIR, xray_bin)
+    os.environ["XRAY_LOCATION_ASSET"] = str(active_asset_dir)
+    has_geoip = (active_asset_dir / "geoip.dat").exists()
+    private_ip_rules = (
+        ["geoip:private"]
+        if has_geoip
+        else ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7", "fe80::/10"]
+    )
+
     xray_conf = {
         "log": {"loglevel": "warning"},
         "routing": {
@@ -1137,35 +1198,44 @@ def main():
                 {
                     "type": "field",
                     "outboundTag": "block",
-                    "ip": ["geoip:private"]
+                    "ip": private_ip_rules
                 }
             ]
         },
         "inbounds": inbounds,
         "outbounds": [
-            {"protocol": "freedom", "tag": "direct"},
+            {"protocol": "freedom", "tag": "direct", "settings": {"domainStrategy": "UseIP"}},
             {"protocol": "blackhole", "tag": "block"}
         ]
     }
 
-    secure_write_text(CONFIG_FILE, json.dumps(xray_conf, indent=2))
+    xray_conf_bytes = json.dumps(xray_conf).encode("utf-8")
 
-    # 预校验配置
+    # 通过 stdin 内存管道预校验配置（不向磁盘写入明文 .config.json）
     try:
-        subprocess.run([str(xray_bin), "-test", "-config", str(CONFIG_FILE)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(
+            [str(xray_bin), "-test", "-config", "stdin:"],
+            input=xray_conf_bytes,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=get_safe_env({"XRAY_LOCATION_ASSET": str(active_asset_dir)}),
+        )
         logger.info("[Xray] 配置预校验成功 (Syntax OK)")
     except subprocess.CalledProcessError as e:
-        logger.error(f"[Xray] 配置校验失败: {e.stderr.decode('utf-8', errors='ignore')}")
+        if not SILENT_MODE:
+            logger.error(f"[Xray] 配置校验失败: {e.stderr.decode('utf-8', errors='ignore')}")
         sys.exit(1)
 
-    # 启动 Xray
+    # 启动 Xray（无文件 stdin 内存喂入配置）
     is_win = platform.system().lower() == "windows"
-    xray_cmd = [str(xray_bin), "run", "-config", str(CONFIG_FILE)] if is_win else ["node /app/worker.js", "run", "-config", str(CONFIG_FILE)]
+    xray_cmd = [str(xray_bin), "run", "-config", "stdin:"] if is_win else ["python3 /app/worker.py", "run", "-config", "stdin:"]
     supervise_process(
         "Xray-core",
         xray_cmd,
-        env=get_safe_env({"XRAY_LOCATION_ASSET": str(ASSET_DIR)}),
+        env=get_safe_env({"XRAY_LOCATION_ASSET": str(active_asset_dir)}),
         executable=None if is_win else str(xray_bin),
+        stdin_data=xray_conf_bytes,
     )
 
     if NEED_WS_XHTTP:
@@ -1270,22 +1340,23 @@ def main():
             links.append(f"ss://{u_info}@{fmt_ip}:{SS_PORT}#{urllib.parse.quote(name + '-SS2022')}")
 
         if S5_PORT and fmt_ip:
-            s5_info = base64.urlsafe_b64encode(f"{S5_USER}:{S5_PASS}".encode("utf-8")).decode("utf-8").rstrip("=")
+            s5_info = base64.b64encode(f"{S5_USER}:{S5_PASS}".encode("utf-8")).decode("utf-8")
             links.append(f"socks://{s5_info}@{fmt_ip}:{S5_PORT}#{urllib.parse.quote(name + '-Socks5')}")
 
         if links:
             b64 = base64.b64encode("\n".join(links).encode("utf-8")).decode("utf-8")
             sub_content_holder[0] = b64
-            try:
-                secure_write_text(SUB_FILE, b64)
-            except Exception:
-                pass
             return links, b64
         return [], ""
 
     # 内部分流 HTTP / WS Server (多路复用网关)
     class MultiProxyHandler(http.server.BaseHTTPRequestHandler):
         timeout = 30
+        server_version = "nginx"
+        sys_version = ""
+
+        def version_string(self):
+            return "nginx"
 
         def log_message(self, format, *args):
             pass
@@ -1310,7 +1381,7 @@ def main():
                 is_main_server = (self.server.server_address[1] == INBOUND_PORT)
                 allow_xhttp = NEED_WS_XHTTP and ((not is_main_server) or ENABLE_DIRECT_WS)
                 if allow_xhttp:
-                    self.proxy_stream(V_XHTTP_PORT)
+                    self.proxy_stream(V_XHTTP_PORT, force_close=True)
                     return
 
             # B. 订阅接口
@@ -1336,7 +1407,7 @@ def main():
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
                     self.end_headers()
                     if send_body:
-                        self.wfile.write(b"Tunnel initializing, please retry in 5 seconds...")
+                        self.wfile.write(b"Service Unavailable")
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -1346,13 +1417,31 @@ def main():
                     self.wfile.write(sub_content_holder[0].encode("utf-8"))
                 return
 
-            # C. 伪装网页
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "public, max-age=3600")
+            # C. 健康检查接口
+            if self.command in ("GET", "HEAD") and parsed.path in ("/health", "/healthz"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(b"ok")
+                return
+
+            # D. 伪装网页（仅根路径与 /index.html 返回 200，其余未知路径返回正常 404）
+            if self.command in ("GET", "HEAD") and parsed.path in ("/", "/index.html"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(camouflage_html.encode("utf-8"))
+                return
+
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
             if send_body:
-                self.wfile.write(camouflage_html.encode("utf-8"))
+                self.wfile.write(b"Not Found")
 
         def handle_one_request(self):
             # 捕获 WebSocket Upgrade 升级
@@ -1391,7 +1480,7 @@ def main():
             except (socket.timeout, ConnectionResetError, BrokenPipeError):
                 self.close_connection = True
 
-        def proxy_stream(self, port: int):
+        def proxy_stream(self, port: int, force_close: bool = False):
             target_sock = None
             try:
                 target_sock = socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -1399,11 +1488,16 @@ def main():
 
                 # 发送重组的 HTTP 请求行与请求头至内部端口 (过滤潜在 CRLF 注入)
                 target_sock.sendall(self.raw_requestline)
-                req_headers = [
-                    f"{k}: {v}\r\n".encode("utf-8")
-                    for k, v in self.headers.items()
-                    if not re.search(r"[\r\n]", str(k)) and not re.search(r"[\r\n]", str(v))
-                ]
+                req_headers = []
+                for k, v in self.headers.items():
+                    ks, vs = str(k), str(v)
+                    if re.search(r"[\r\n]", ks) or re.search(r"[\r\n]", vs):
+                        continue
+                    if force_close and ks.lower() in ("connection", "keep-alive", "proxy-connection"):
+                        continue
+                    req_headers.append(f"{ks}: {vs}\r\n".encode("utf-8"))
+                if force_close:
+                    req_headers.append(b"Connection: close\r\n")
                 req_headers.append(b"\r\n")
                 target_sock.sendall(b"".join(req_headers))
 
@@ -1461,6 +1555,8 @@ def main():
                                     other.shutdown(socket.SHUT_WR)
                                 except Exception:
                                     pass
+                                if force_close and s is target_sock:
+                                    return
                                 continue
                             last_activity = time.time()
                             try:
@@ -1484,17 +1580,41 @@ def main():
         allow_reuse_address = (platform.system().lower() != "windows")
         request_queue_size = 128
 
+        def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+            self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
+            super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+        def server_bind(self):
+            if self.address_family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                try:
+                    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                except OSError:
+                    pass
+            super().server_bind()
+
+    def make_http_server(host: str, port: int):
+        try:
+            return ThreadedTCPServer((host, port), MultiProxyHandler), host
+        except OSError:
+            if host == "::":
+                return ThreadedTCPServer(("0.0.0.0", port), MultiProxyHandler), "0.0.0.0"
+            raise
+
     if not DISABLE_ARGO:
-        argo_listen_host = "0.0.0.0" if XHTTP_DOWN_MODE == "cdn" else "127.0.0.1"
-        argo_server = ThreadedTCPServer((argo_listen_host, ARGO_PORT), MultiProxyHandler)
+        argo_want = LISTEN_ADDR if XHTTP_DOWN_MODE == "cdn" else "127.0.0.1"
+        argo_server, argo_listen_host = make_http_server(argo_want, ARGO_PORT)
         threading.Thread(target=argo_server.serve_forever, daemon=True).start()
         logger.info(f"[Argo] 多协议单端口分流引擎运行于 {argo_listen_host}:{ARGO_PORT}")
-        if argo_listen_host == "0.0.0.0":
-            logger.warning(f"[安全提醒] XHTTP_DOWN_MODE=cdn 模式下 Argo 端口监听 0.0.0.0:{ARGO_PORT} (明文 HTTP)，请确保仅供前置反代/CDN 访问或配置防火墙")
+        if XHTTP_DOWN_MODE == "cdn":
+            logger.warning(f"[安全提醒] XHTTP_DOWN_MODE=cdn 模式下 Argo 端口监听 {argo_listen_host}:{ARGO_PORT} (明文 HTTP)，请确保仅供前置反代/CDN 访问或配置防火墙")
 
-    main_server = ThreadedTCPServer(("0.0.0.0", INBOUND_PORT), MultiProxyHandler)
+    main_server, main_listen_host = make_http_server(LISTEN_ADDR, INBOUND_PORT)
     threading.Thread(target=main_server.serve_forever, daemon=True).start()
-    logger.info(f"[HTTP] Web 伪装站与订阅服务运行于 http://0.0.0.0:{INBOUND_PORT}")
+    main_disp = f"[{main_listen_host}]" if ":" in main_listen_host else main_listen_host
+    if SILENT_MODE:
+        print(f"Service listening on port {INBOUND_PORT}", flush=True)
+    else:
+        logger.info(f"[HTTP] Web 伪装站与订阅服务运行于 http://{main_disp}:{INBOUND_PORT}")
     if ENABLE_DIRECT_WS:
         logger.info(f"[Direct-WS] 主端口直连分流已启用 ({XHTTP_PATH_VLESS}, {WS_PATH_VLESS}, {WS_PATH_VMESS}, {WS_PATH_TROJAN})，请配合 PaaS/CDN/反代 443 TLS 域名使用")
     if DISABLE_ARGO:
@@ -1558,7 +1678,7 @@ def main():
                 print(f"(已开启主端口直连分流: xhttp={XHTTP_PATH_VLESS}, vless-ws={WS_PATH_VLESS}, vmess-ws={WS_PATH_VMESS}, trojan-ws={WS_PATH_TROJAN}；请搭配前置 TLS/CDN 域名 + 端口 443 使用)")
             for lk in cur_links:
                 print(lk)
-            print("============================================================\n")
+            print("============================================================\n", flush=True)
 
             clear_min = safe_int(CONF_LOG_CLEAR_MINUTES or os.environ.get("LOG_CLEAR_MINUTES"), 2)
             if clear_min > 0:
@@ -1580,7 +1700,7 @@ def main():
             cf_bin = prepare_cloudflared()
             if ARGO_DOMAIN and ARGO_AUTH:
                 logger.info(f"[Argo] 启动固定隧道: {ARGO_DOMAIN}...")
-                cmd = ([str(cf_bin)] if is_win else ["node /app/bridge.js"]) + ["tunnel", "--edge-ip-version", "auto", "--no-autoupdate"]
+                cmd = ([str(cf_bin)] if is_win else ["python3 /app/bridge.py"]) + ["tunnel", "--edge-ip-version", "auto", "--no-autoupdate"]
                 if ARGO_PROTOCOL:
                     cmd.extend(["--protocol", ARGO_PROTOCOL])
                 cmd.append("run")
@@ -1590,7 +1710,14 @@ def main():
                     while not is_shutting_down:
                         proc = None
                         try:
-                            popen_kw = {"env": env, "stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "text": True}
+                            popen_kw = {
+                                "env": env,
+                                "stdout": subprocess.DEVNULL,
+                                "stderr": subprocess.PIPE,
+                                "text": True,
+                                "encoding": "utf-8",
+                                "errors": "replace",
+                            }
                             if not is_win:
                                 popen_kw["executable"] = str(cf_bin)
                             proc = subprocess.Popen(cmd, **popen_kw)
@@ -1613,6 +1740,15 @@ def main():
                                         proc.stderr.close()
                                 except Exception:
                                     pass
+                                if proc.poll() is None:
+                                    try:
+                                        proc.terminate()
+                                        proc.wait(timeout=3.0)
+                                    except Exception:
+                                        try:
+                                            proc.kill()
+                                        except Exception:
+                                            pass
                                 if proc.pid:
                                     remove_pid(proc.pid)
                                 untrack_subprocess(proc)
@@ -1621,7 +1757,7 @@ def main():
                 threading.Thread(target=cf_runner, daemon=True).start()
             else:
                 logger.info("[Argo] 启动临时隧道 (Quick Tunnel)...")
-                cmd = ([str(cf_bin)] if is_win else ["node /app/bridge.js"]) + ["tunnel", "--edge-ip-version", "auto", "--no-autoupdate"]
+                cmd = ([str(cf_bin)] if is_win else ["python3 /app/bridge.py"]) + ["tunnel", "--edge-ip-version", "auto", "--no-autoupdate"]
                 if ARGO_PROTOCOL:
                     cmd.extend(["--protocol", ARGO_PROTOCOL])
                 cmd.extend(["--url", f"http://127.0.0.1:{ARGO_PORT}"])
@@ -1629,7 +1765,14 @@ def main():
                     while not is_shutting_down:
                         proc = None
                         try:
-                            popen_kw = {"env": get_safe_env(), "stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "text": True}
+                            popen_kw = {
+                                "env": get_safe_env(),
+                                "stdout": subprocess.DEVNULL,
+                                "stderr": subprocess.PIPE,
+                                "text": True,
+                                "encoding": "utf-8",
+                                "errors": "replace",
+                            }
                             if not is_win:
                                 popen_kw["executable"] = str(cf_bin)
                             proc = subprocess.Popen(cmd, **popen_kw)
@@ -1654,6 +1797,15 @@ def main():
                                         proc.stderr.close()
                                 except Exception:
                                     pass
+                                if proc.poll() is None:
+                                    try:
+                                        proc.terminate()
+                                        proc.wait(timeout=3.0)
+                                    except Exception:
+                                        try:
+                                            proc.kill()
+                                        except Exception:
+                                            pass
                                 if proc.pid:
                                     remove_pid(proc.pid)
                                 untrack_subprocess(proc)
@@ -1676,7 +1828,7 @@ def main():
                 km_endpoint = KOMARI_DOMAIN.strip()
                 if not re.match(r"^https?://", km_endpoint, re.I):
                     km_endpoint = f"https://{km_endpoint}"
-                km_cmd = ([str(km_bin)] if is_win else ["node /app/metrics.js"]) + ["--disable-web-ssh", "--disable-auto-update", "-e", km_endpoint]
+                km_cmd = ([str(km_bin)] if is_win else ["python3 /app/metrics.py"]) + ["--disable-web-ssh", "--disable-auto-update", "-e", km_endpoint]
                 km_env = get_safe_env({"AGENT_ENDPOINT": km_endpoint, "AGENT_TOKEN": KOMARI_TOKEN})
                 supervise_process("Komari-Agent", km_cmd, env=km_env, executable=None if is_win else str(km_bin))
                 logger.info("[Komari] 监控探针已启动 (已禁用远程 Web SSH 与自动更新)")

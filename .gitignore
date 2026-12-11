@@ -9,6 +9,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .xray-core/
+.runtime/
 bin/
 state/
 CODE_AUDIT_REPORT.md

@@ -6,3 +6,9 @@ turn2socks/
 xray.sh
 .gitignore
 .gitattributes
+**/.xray-core
+**/.runtime
+node_modules
+**/.env*
+*.log
+*.pid

@@ -34,9 +34,11 @@ type mock struct {
 	ctrls                []net.Conn
 	nonce                string
 
-	failPerm  bool // CreatePermission 返回 403
-	staleOnce int32
-	fakeV6    bool // IPv6 目标不真实拨号 (沙箱可能没有 IPv6)
+	failPerm   bool // CreatePermission 返回 403
+	staleOnce  int32
+	fakeV6     bool          // IPv6 目标不真实拨号 (沙箱可能没有 IPv6)
+	hangTarget string        // 命中该 peer 时延迟响应 Connect，模拟死 IP 超时
+	hangDelay  time.Duration
 }
 
 func verifyMI(raw, key []byte) bool {
@@ -183,7 +185,16 @@ func (m *mock) handle(c net.Conn) {
 			peer := decodePeer(msg.Attrs[atXorPeerAddress], msg.TxID)
 			m.mu.Lock()
 			m.connPeers = append(m.connPeers, peer)
+			hangTarget, hangDelay := m.hangTarget, m.hangDelay
 			m.mu.Unlock()
+			if hangTarget != "" && peer == hangTarget {
+				txid := msg.TxID
+				go func() {
+					time.Sleep(hangDelay)
+					_, _ = c.Write(errResp(447, txid, 0x011A))
+				}()
+				continue
+			}
 			var pc net.Conn
 			if !(m.fakeV6 && strings.HasPrefix(peer, "[")) {
 				var err error
@@ -442,5 +453,53 @@ func TestNoAuthServer(t *testing.T) {
 	_, err := tc.DialRelay(context.Background(), net.ParseIP("127.0.0.1"), 1)
 	if err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("期望到达 CreatePermission 阶段并返回 403，实际: %v", err)
+	}
+}
+
+func TestConnectTimeoutKeepsSession(t *testing.T) {
+	m := newMock(t)
+	port := echoServer(t)
+	deadPort := 19999
+	m.mu.Lock()
+	m.hangTarget = fmt.Sprintf("127.0.0.1:%d", deadPort)
+	m.hangDelay = 600 * time.Millisecond
+	m.mu.Unlock()
+
+	tc := &TurnClient{Server: m.ln.Addr().String(), Username: "u", Password: "p", Timeout: 200 * time.Millisecond}
+	defer tc.Close()
+
+	// 先建立一条正常会话并确认 Allocation = 1
+	c1, err := tc.DialRelay(context.Background(), net.ParseIP("127.0.0.1"), port)
+	if err != nil {
+		t.Fatalf("首次连接失败: %v", err)
+	}
+	defer c1.Close()
+
+	// 访问死 IP，单次 Connect 超时，不应销毁共享 session
+	_, err = tc.DialRelay(context.Background(), net.ParseIP("127.0.0.1"), deadPort)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("期望死 IP 返回超时错误，实际: %v", err)
+	}
+
+	// 立即发起新的正常连接，应复用原 Allocation（allocs 仍为 1）
+	c2, err := tc.DialRelay(context.Background(), net.ParseIP("127.0.0.1"), port)
+	if err != nil {
+		t.Fatalf("死 IP 超时后正常连接失败: %v", err)
+	}
+	defer c2.Close()
+
+	if got := atomic.LoadInt32(&m.allocs); got != 1 {
+		t.Fatalf("单次 Connect 超时不应重建 Allocation，期望 allocs=1，实际=%d", got)
+	}
+
+	// 验证延迟到达的 447 响应被安全丢弃后，后续连接依旧正常
+	time.Sleep(500 * time.Millisecond)
+	c3, err := tc.DialRelay(context.Background(), net.ParseIP("127.0.0.1"), port)
+	if err != nil {
+		t.Fatalf("迟到响应到达后连接失败: %v", err)
+	}
+	defer c3.Close()
+	if got := atomic.LoadInt32(&m.allocs); got != 1 {
+		t.Fatalf("迟到响应不应破坏控制连接，期望 allocs=1，实际=%d", got)
 	}
 }
